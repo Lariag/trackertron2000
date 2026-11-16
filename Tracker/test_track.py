@@ -127,6 +127,13 @@ class TrackTest(unittest.TestCase):
     def body(self, item_id):
         return json.loads("\n".join(self.ok("--json", "show", str(item_id))))["body"]
 
+    # Write `text` to a file named `name` in the test's folder, in `encoding`; returns its path.
+    def write_file(self, name, text, encoding="utf-8"):
+        path = os.path.join(self.dir.name, name)
+        with open(path, "w", encoding=encoding) as f:
+            f.write(text)
+        return path
+
     # --- Empty database ---
     def test_empty(self):
         self.assertEqual(self.ok("next"), [])
@@ -640,6 +647,19 @@ class TrackTest(unittest.TestCase):
             f.write((self.spec_body("x\ny", crlf=True) + "\r\n").encode("utf-8"))
         self.ok("set", "2", f"body=@{path}")
         self.assertEqual(self.body(2), self.spec_body("x\ny"))  # files keep their \r until normalized
+
+    # A leading byte-order mark is dropped from stdin and files: Windows PowerShell 5.1 puts one in
+    # front of what it pipes, and it read as text before the first section (known issue, 2026-10-27).
+    def test_byte_order_mark(self):
+        self.ok("add", "spec", "A", "--body-file", "-", stdin="﻿" + self.spec_body("piped"))
+        self.assertEqual(self.body(1), self.spec_body("piped"))
+        bom_file = lambda name, text: self.write_file(name, text, "utf-8-sig")
+        self.ok("add", "spec", "B", "--body-file", bom_file("body.md", self.spec_body("filed")))
+        self.assertEqual(self.body(2), self.spec_body("filed"))
+        self.ok("replace", "2", "--old-file", bom_file("old.txt", "filed"), "--new-file", bom_file("new.txt", "replaced"))
+        self.assertEqual(self.body(2), self.spec_body("replaced"))
+        self.ok("note", "1", "--file", "-", stdin="﻿noted")
+        self.assertEqual(json.loads("\n".join(self.ok("--json", "show", "1")))["notes"][0]["text"], "noted")
 
     # An inline text of exactly '-' reads stdin too, never stores a literal '-' (Known issues #19).
     def test_inline_dash_reads_stdin(self):

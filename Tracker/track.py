@@ -486,7 +486,8 @@ def reads_stdin(text, path):
 
 # A body/note from the command line, from a file (`path`), or from stdin when either is `-`, so
 # multi-line text needs no temporary file. Line breaks normalized; text from a file or stdin also
-# loses its trailing ones. Empty stdin is refused: it means the pipe failed, and storing it would
+# loses a leading byte-order mark (Windows PowerShell 5.1 puts one in front of what it pipes) and its
+# trailing line breaks. Empty stdin is refused: it means the pipe failed, and storing it would
 # silently empty the text.
 def read_text(text, path):
     if reads_stdin(text, path):
@@ -497,7 +498,9 @@ def read_text(text, path):
     elif path:
         with open(path, encoding="utf-8", newline="") as f:
             text = f.read()
-    return normalize_newlines(text or "").rstrip("\n") if path else normalize_newlines(text or "")
+    if not path:
+        return normalize_newlines(text or "")
+    return normalize_newlines(text.removeprefix("﻿")).rstrip("\n")
 
 
 # Refuse a write when the item changed since the caller read it (`--if-version N`), so an edit
