@@ -56,15 +56,18 @@ document).
 | `changed` | `YYYY-MM-DD HH:MM` of this version |
 | `deleted` | `1` on a logically deleted item (hidden from every command unless asked; `restore` appends a version with `0`) |
 | `type` | `spec` (a piece of the specification: what the project or one of its systems is and how it works; the body is the spec text), `feature` (something to build), `bug` (wrong behaviour, seen), `debt` (does not change behaviour: performance, code quality, tooling), `problem` (not wrong yet, but may make things misbehave later) |
-| `status` | `draft` (wanted, still being defined), `open` (defined, waiting), `doing` (in progress), `done`, `dropped` |
+| `status` | `draft` (wanted, still being defined), `open` (defined, waiting), `doing` (in progress), `postponed` (decided, kept for later: not worked on, never ranked; not for specs, which are only `draft` or `open`), `done`, `dropped` |
 | `subject` | free text, by convention a subject of the spec, or empty |
 | `title` | one line |
 | `body` | markdown, any length, in the type's fixed sections (see below) |
 | `closed` | `YYYY-MM-DD`, set when the status becomes `done` or `dropped`, cleared when reopened |
+| `parent` | the id of the item this one belongs to, or empty. Any item can be the parent of any item, of any type; an item has one parent at most, and never itself or one of its own descendants (refused). A parent's status is never worked out from its children: it is closed only by hand |
 
 **ranks**: `item_id`, `rank` - position in the "next" order, integers `1..k` over the `open`/`doing`
-items that have one; absent = backlog. Closing, dropping or deleting removes the rank and renumbers
-the rest. Rank changes make no version.
+items that have one; absent = backlog. **One ranked list per parent**: the items without a parent make the top
+level, and each item's children make a list of their own, so a child's rank is its position among its
+siblings. Closing, dropping, postponing or deleting removes the rank and renumbers the rest; changing an item's
+parent removes its rank (another list). Rank changes make no version.
 
 **notes**: `id`, `item_id`, `date` (`YYYY-MM-DD HH:MM`), `text` (markdown). A running log per item:
 what was tried, what was measured, what was decided. A bug investigation is its notes.
@@ -79,8 +82,10 @@ Rules the schema encodes:
 - **Type is what the thing is and never changes by itself**; status is the phase it is in. "A
   feature still being defined" is `feature` + `draft`.
 - **`next` is a position, not a status.** Statuses have a lifecycle order
-  (`draft → open → doing → done|dropped`); the priority order is `rank`, and only `open`/`doing`
-  items have one.
+  (`draft → open → doing → done|dropped`, with `postponed` set aside until reopened); the priority order is
+  `rank`, and only `open`/`doing` items have one.
+- **A big piece of work is a parent with children**: the parent summarizes it, its children are its parts
+  in their own order. Only the top level is the main list; the children show under their parent.
 - **`debt` and `problem` are different things**: debt never makes anything misbehave (it costs
   performance, clarity or time); a problem is something that may make behaviour go wrong.
 
@@ -101,13 +106,13 @@ Every `ID` argument (and `--mentions ID`) takes the id bare or with its `#` (`42
 |---|---|
 | `track guide` | print this reference |
 | `track init --language en\|es` | make a tracker folder (see "The tracker folder"); normally run through the repository's `Tracker\init.bat` |
-| `track next [-n N] [--section TITLE]` | the ranked list: `doing` items first, then `open` by rank; `N` lines (default 10). Unranked open items are not shown (`track list --status open` shows them). `--section`: see below |
-| `track list [--type T] [--status S] [--subject X] [--all] [--deleted] [--search TEXT] [--mentions ID]` | one line per matching item. Without `--status`, closed items are excluded unless `--all`; `--deleted` lists the deleted items instead. `--search`: every word of `TEXT` must appear, in any order and ignoring case, in the title, subject, body or notes (the same rule the GUI uses, by asking the CLI). `--mentions ID`: only items whose body mentions `#ID`. `--section TITLE`: each line followed by that section's content (see below) |
+| `track next [ID] [-n N] [--section TITLE]` | the ranked list of the top level: `doing` items first, then `open` by rank; `N` items (default 10). Each item is followed, indented, by its `doing` children and then its first ranked `open` child, and so on down the levels; a `doing` child stays under its parent, and an item out of `next` (unranked, postponed, draft, closed) takes its children out with it. With `ID`, the same for that item's children. Unranked open items are not shown (`track list --status open` shows them). `--section`: see below |
+| `track list [--type T] [--status S] [--subject X] [--all] [--deleted] [--search TEXT] [--mentions ID] [--parent ID]` | one line per matching item. Without `--status`, closed items are excluded unless `--all`; `--deleted` lists the deleted items instead. `--search`: every word of `TEXT` must appear, in any order and ignoring case, in the title, subject, body or notes (the same rule the GUI uses, by asking the CLI). `--mentions ID`: only items whose body mentions `#ID`. `--parent ID`: only the children of `#ID`. `--section TITLE`: each line followed by that section's content (see below) |
 | `track refs ID [--type T]` | both directions of an item's references: the items its body and notes mention (a missing or deleted id is listed as such) and the items whose body or notes mention it; a reference only in notes says `(in notes)`. `--type` keeps only references of that type |
 | `track refs --check` | every wrong reference in the bodies of the live items, by item: `Specs: #12 is deleted`. Notes are never checked |
 | `track show ID [--version N] [--deleted] [--expand]` | the header, the body (raw markdown) and the notes, oldest first; a question is marked `[question N, open]` or `[question N, answered in M]`, an answer `[answer M to N, N2]`. `--version N` shows an older version, `--deleted` allows a deleted item. `--expand` follows each reference of the body and the notes with what it names: `#12 «Title»`, `#12 (deleted)` or `#12 (missing)` |
-| `track history ID` | one line per version: `vN date type status subject title [DELETED]` |
-| `track add TYPE "title" [--subject X] [--status draft\|open] [--body TEXT \| --body-file PATH] [--rank N]` | new item; default status `open`, unranked. Without a body, the body is the type's sections, empty; a body given must follow them. Prints the new id |
+| `track history ID` | one line per version: `vN date type status subject title [DELETED] [parent #P]` |
+| `track add TYPE "title" [--subject X] [--status draft\|open] [--body TEXT \| --body-file PATH] [--rank N] [--parent ID]` | new item; default status `open`, unranked (`--rank`: its position in its parent's list, or the top level's). Without a body, the body is the type's sections, empty; a body given must follow them. Prints the new id |
 | `track sections ID` | the body's markdown headings, one per line |
 | `track sections --check` | every live item whose body does not follow its type's sections, each followed by what was expected and what was found; nothing when all do |
 | `track section ID TITLE` | one section's content (heading line excluded) |
@@ -118,10 +123,10 @@ Every `ID` argument (and `--mentions ID`) takes the id bare or with its `#` (`42
 | `track ask ID "text"` (or `--file PATH`, or `--note N`) | append a question note (with the recommended proposal in its text); prints `note N`. `--note N` marks the item's existing note `N` as a question instead (how notes written before `ask` existed become questions) |
 | `track answer N[,N2...] "text"` (or `--file PATH`, or `--note M`) | append, to the questions' item, the note that answers question notes `N` (one or several, all of one item), which closes them; prints `note M`. `--note M` marks the existing note `M` as the answer instead: it must be of the same item, later than every question, and not a question. Fails if a note is not a question or is already answered |
 | `track questions` | every unanswered question of the live items, oldest first: `note N` and the item's line, then the question's text indented |
-| `track set ID field=value ...` | change `title`, `type`, `status`, `subject`, `rank`, `body` (`body=@PATH` reads a file). `status=done/dropped` behaves like `close`/`drop` |
-| `track close ID ["note"]` / `track drop ID ["note"]` | status `done`/`dropped`, `closed` = today, rank cleared, optional final note. Warns when the item still has open questions |
-| `track rank ID N` | insert the item at position `N` of the ranked list (shifting the rest); `N = 0` sends it to the backlog. Only `open`/`doing` items can be ranked |
-| `track delete ID` / `track restore ID` | logical delete (the item disappears from every command, its rank is removed) and its undo. `delete` warns when live bodies still mention the item |
+| `track set ID field=value ...` | change `title`, `type`, `status`, `subject`, `rank`, `parent`, `body` (`parent=0` removes it; `body=@PATH` reads a file). `status=done/dropped` behaves like `close`/`drop` |
+| `track close ID ["note"]` / `track drop ID ["note"]` | status `done`/`dropped`, `closed` = today, rank cleared, optional final note. Warns when the item still has open questions or children not closed (they stay as they are) |
+| `track rank ID N` | insert the item at position `N` of its ranked list, its parent's or the top level's (shifting the rest); `N = 0` sends it to the backlog. Only `open`/`doing` items can be ranked |
+| `track delete ID` / `track restore ID` | logical delete (the item disappears from every command, its rank is removed) and its undo. `delete` warns when live bodies still mention the item, or when it has children (out of `next` with it) |
 | `track subjects` | the distinct subjects with their open counts |
 | `track report` | the statistics of the live items, always as JSON (see **Report** below). Reads only |
 | `track export DIR` | write the latest, non-deleted items as markdown files into a new `DIR/tracker_export_<YYYY-MM-DD_HHMMSS>/`; prints the folder. Reads only |
@@ -204,7 +209,9 @@ Bodies and notes are read differently:
   names an item deleted afterwards is not wrong.
 
 **Export** writes `Specs/`, `Features/`, `Bugs/`, `Debt/`, `Problems/` with one `NNNN Title.md` per item, plus
-the index files `Next steps.md`, `Drafts.md`, `Potential problems.md`, `Debt.md` and `Done.md`. The
+the index files `Next steps.md` (the top level), `Drafts.md`, `Postponed.md`, `Potential problems.md`, `Debt.md`
+and `Done.md`. A child's file goes inside a folder named like its parent's file, next to it (`Features/0012
+Big one/0034 Part.md`, whatever the child's type), with that parent's own `Next steps.md` of its children. The
 `tracker_export_*/` folders are git-ignored when they are made inside the tracker folder.
 
 **Report.** `track report` prints the statistics as JSON, with or without `--json`; the GUI's Report
@@ -255,12 +262,13 @@ report** is `item_id`, `title`, `type`, `status`, `subject`, then the list's own
 **JSON.** `--json` before the command makes the reading commands print JSON (it is what the GUI reads).
 **An item's id is always `item_id`, in every JSON output, and nothing else names an item**:
 - **An item row** (`list`, `next`, `show`, and each entry of `refs` and `questions`): `item_id`, `version`,
-  `changed`, `type`, `status`, `subject`, `title`, `body`, `closed`, `deleted`, `created`, `rank`. `list` adds
-  `notes_text` (every note of the item, joined); `list`/`next --section` add `section`; `show` adds `notes` (and,
-  with `--expand`, `expanded_body`); `questions` adds `note_id` (the question's note number), `asked` (its date)
+  `changed`, `type`, `status`, `subject`, `title`, `body`, `closed`, `deleted`, `parent`, `created`, `rank`. `list` adds
+  `notes_text` (every note of the item, joined); `list`/`next --section` add `section`; `show` adds `notes` and `children` (item rows, in the next order) (and,
+  with `--expand`, `expanded_body` and `expanded_parent`, the parent's reference with its title); `next` adds
+  `depth` (0 at the top of the list, 1 for a child shown under it...); `questions` adds `note_id` (the question's note number), `asked` (its date)
   and `text`; a `refs` entry adds `in`.
-- **A version row** (`history`, `show --version N`): the same columns as an item row's first ten, `item_id` to
-  `deleted`; `show --version` adds `created` and a null `rank`.
+- **A version row** (`history`, `show --version N`): the same columns as an item row's first eleven, `item_id` to
+  `parent`; `show --version` adds `created` and a null `rank`.
 - **A note** (each entry of `show`'s `notes`): `id` is **the note's own number** (what `note`, `ask` and
   `answer` print, and what `answer`/`ask --note` take), never an item; `item_id` is its item's. It also carries
   `date`, `text`, `question`, `answered_by` and `answers` (the list of questions it answers; and, with

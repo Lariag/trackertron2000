@@ -49,6 +49,12 @@ Index:
 - report without import: totals, deleted apart, completion and answer times (mean, median, mode), recorded closed and never opened in no time, top lists
 - report with import: the opening burst detected by its closings, imported closed only in the totals, imported times counted
 - report sections: by subject, reopened, ranked, status times, oldest and stale items, most notes, open questions by item, activity per day
+- postponed: not for specs, never ranked (postponing clears the rank), out of next, reopened by hand
+- parents: set and cleared, history; refused: itself, a descendant, a missing item; ranks per parent; changing parent clears the rank
+- next with parents: top level only, each parent followed by its doing children then its first ranked one, down the levels; next ID lists the children
+- show, list --parent, close and delete with children: the parent and children shown, the children listed, warnings
+- old database: one made before parents gets the column on open, its items without a parent
+- export with parents: a child's file inside a folder named like its parent's file, with the children's Next steps; Postponed.md
 """
 import json
 import os
@@ -460,7 +466,7 @@ class TrackTest(unittest.TestCase):
         folder = self.ok("export", target)[0]
         name = os.path.basename(folder)
         self.assertTrue(name.startswith("tracker_export_") and len(name) == len("tracker_export_2026-09-20_141500"), name)
-        self.assertEqual(sorted(os.listdir(folder)), ["Bugs", "Debt", "Debt.md", "Done.md", "Drafts.md", "Features", "Next steps.md", "Potential problems.md", "Problems", "Specs"])
+        self.assertEqual(sorted(os.listdir(folder)), ["Bugs", "Debt", "Debt.md", "Done.md", "Drafts.md", "Features", "Next steps.md", "Postponed.md", "Potential problems.md", "Problems", "Specs"])
         self.assertEqual(os.listdir(os.path.join(folder, "Bugs")), ["0001 Drift on dedicated.md", "0007 Fixed one.md"])  # no deleted #8
         text = open(os.path.join(folder, "Bugs", "0001 Drift on dedicated.md"), encoding="utf-8").read()
         self.assertTrue(text.startswith("# #1 Drift: on/dedicated?\n\n**bug** - open  \nsubject: Physics"), text)
@@ -483,6 +489,140 @@ class TrackTest(unittest.TestCase):
         self.assertNotIn("Gone", done)
         self.assertIn("not a folder", self.fails("export", os.path.join(target, "missing")))
         self.assertEqual(open(self.dump, encoding="utf-8").read(), dump_before)  # an export changes nothing
+
+    # --- postponed ---
+    def test_postponed(self):
+        self.add("feature", "A", "--rank", "1")
+        self.add("feature", "B", "--rank", "2")
+        self.add("spec", "S")
+        self.ok("set", "1", "status=postponed")
+        self.assertEqual([line.split()[-1] for line in self.ok("next")], ["B"])  # out of next, the rank cleared
+        self.assertEqual(self.ok("next")[0][:3], " 1.")
+        self.assertIsNone(json.loads("\n".join(self.ok("--json", "show", "1")))["rank"])
+        self.assertIn("only open/doing", self.fails("rank", "1", "1"))
+        self.assertEqual(self.ok("list"), ["#1    feature  postponed              A",
+                                           "#2    feature  open                   B",
+                                           "#3    spec     open                   S"])  # still listed: not closed
+        self.assertIn("a spec cannot be postponed", self.fails("set", "3", "status=postponed"))
+        self.assertIn("a spec cannot be postponed", self.fails("set", "1", "type=spec"))
+        self.assertIn("a spec cannot be postponed", self.fails("add", "spec", "T", "--status", "postponed"))
+        self.add("bug", "C", "--status", "postponed")
+        self.ok("set", "1", "status=open")
+        self.ok("rank", "1", "1")
+        self.assertEqual([line.split()[-1] for line in self.ok("next")], ["A", "B"])
+
+    # --- parents ---
+    def test_parents(self):
+        for title in "PABC":
+            self.add("feature", title)
+        self.ok("set", "2", "parent=1")
+        self.ok("set", "3", "parent=#1")
+        self.ok("set", "4", "parent=2")
+        self.assertEqual(json.loads("\n".join(self.ok("--json", "show", "2")))["parent"], 1)
+        self.assertIn("its own parent", self.fails("set", "1", "parent=1"))
+        self.assertIn("own descendant", self.fails("set", "1", "parent=4"))  # 4 is under 2, under 1
+        self.assertIn("own descendant", self.fails("set", "1", "parent=2"))
+        self.assertIn("no item #99", self.fails("set", "2", "parent=99"))
+        self.assertIn("invalid parent", self.fails("set", "2", "parent=x"))
+        self.assertIn("no item #99", self.fails("add", "bug", "D", "--parent", "99"))
+        # Ranks: one list per parent.
+        self.ok("rank", "1", "1")
+        self.ok("rank", "2", "1")
+        self.ok("rank", "3", "1")  # first among #1's children, before #2
+        self.ok("rank", "4", "1")
+        rank = lambda item: json.loads("\n".join(self.ok("--json", "show", str(item))))["rank"]
+        self.assertEqual([rank(i) for i in (1, 2, 3, 4)], [1, 2, 1, 1])
+        self.add("bug", "E", "--parent", "1", "--rank", "2")
+        self.assertEqual([rank(i) for i in (3, 5, 2)], [1, 2, 3])
+        # Another parent, another list: the rank is cleared, the old list renumbered.
+        self.ok("set", "5", "parent=0")
+        self.assertEqual([rank(i) for i in (5, 3, 2, 1)], [None, 1, 2, 1])
+        self.assertIn("parent #1", self.ok("history", "5")[0])
+        self.assertNotIn("parent", self.ok("history", "5")[-1])
+
+    def test_next_with_parents(self):
+        self.add("feature", "Top")          # 1
+        self.add("feature", "Parent")       # 2
+        self.add("feature", "First", "--parent", "2")   # 3
+        self.add("feature", "Second", "--parent", "2")  # 4
+        self.add("feature", "Started", "--parent", "2")  # 5
+        self.add("feature", "Grandchild", "--parent", "3")  # 6
+        self.add("feature", "Unranked", "--parent", "2")  # 7
+        self.ok("rank", "1", "1")
+        self.ok("rank", "2", "2")
+        self.ok("rank", "3", "1")
+        self.ok("rank", "4", "2")
+        self.ok("rank", "6", "1")
+        self.ok("set", "5", "status=doing")
+        titles = lambda *args: [(len(line) - len(line.lstrip()), line.split()[-1]) for line in self.ok("next", *args)]
+        # A doing child does not move up: it is first under its parent, which keeps its place.
+        self.assertEqual(titles(), [(1, "Top"), (1, "Parent"), (5, "Started"), (5, "First"), (9, "Grandchild")])
+        self.assertEqual(len(self.ok("next", "-n", "1")), 1)
+        self.assertEqual(titles("2"), [(1, "Started"), (1, "First"), (5, "Grandchild"), (1, "Second")])
+        self.assertEqual(self.ok("next", "3"), [" 1. #6    feature  open                 Grandchild"])
+        rows = json.loads("\n".join(self.ok("--json", "next")))
+        self.assertEqual([(row["item_id"], row["depth"]) for row in rows], [(1, 0), (2, 0), (5, 1), (3, 1), (6, 2)])
+        # A parent out of next takes its children with it, doing ones too.
+        self.ok("set", "2", "status=postponed")
+        self.assertEqual(titles(), [(1, "Top")])
+        self.assertEqual([title for _, title in titles("2")], ["Started", "First", "Grandchild", "Second"])
+        self.assertIn("no item #99", self.fails("next", "99"))
+
+    def test_parents_show_list_close_delete(self):
+        self.add("feature", "Parent")
+        self.add("feature", "A", "--parent", "1", "--rank", "1")
+        self.add("bug", "B", "--parent", "1")
+        self.add("feature", "C", "--parent", "1")
+        self.ok("close", "4")
+        lines = self.ok("show", "1")
+        start = lines.index("children:")
+        self.assertEqual(lines[start + 1:start + 4], ["   1. #2    feature  open                 A",
+                                                      "   -. #3    bug      open                 B",
+                                                      "   -. #4    feature  done                 C"])
+        self.assertIn("parent #1 «Parent»", self.ok("show", "2"))
+        shown = json.loads("\n".join(self.ok("--json", "show", "1")))
+        self.assertEqual([kid["item_id"] for kid in shown["children"]], [2, 3, 4])
+        self.assertEqual([line.split()[-1] for line in self.ok("list", "--parent", "1")], ["A", "B"])
+        self.assertEqual([line.split()[-1] for line in self.ok("list", "--all", "--parent", "#1")], ["A", "B", "C"])
+        code, _, err = self.run_track("close", "1")
+        self.assertEqual(code, 0, err)
+        self.assertIn("closed with open children: #2, #3", err)
+        code, _, err = self.run_track("delete", "1")
+        self.assertIn("still has children", err)
+
+    def test_old_database_gets_parents(self):
+        self.add("feature", "Old")
+        conn = sqlite3.connect(self.db)
+        conn.executescript("DROP VIEW latest; ALTER TABLE versions DROP COLUMN parent;")
+        conn.close()
+        self.assertEqual(self.ok("list"), ["#1    feature  open                 Old"])
+        conn = sqlite3.connect(self.db)
+        self.assertIn("parent", [row[1] for row in conn.execute("PRAGMA table_info(versions)")])
+        conn.close()
+        self.add("feature", "New")
+        self.ok("set", "2", "parent=1")
+        self.assertIsNone(json.loads("\n".join(self.ok("--json", "show", "1")))["parent"])
+
+    def test_export_with_parents(self):
+        self.add("feature", "Big: one", "--rank", "1")
+        self.add("bug", "Part", "--parent", "1", "--rank", "1")
+        self.add("feature", "Sub part", "--parent", "2")
+        self.add("feature", "Later", "--status", "postponed")
+        target = os.path.join(self.dir.name, "out")
+        os.mkdir(target)
+        folder = self.ok("export", target)[0]
+        parent = os.path.join(folder, "Features", "0001 Big one")
+        self.assertEqual(sorted(os.listdir(parent)), ["0002 Part", "0002 Part.md", "Next steps.md"])
+        self.assertEqual(sorted(os.listdir(os.path.join(parent, "0002 Part"))), ["0003 Sub part.md", "Next steps.md"])
+        self.assertEqual(os.listdir(os.path.join(folder, "Bugs")), [])
+        steps = open(os.path.join(parent, "Next steps.md"), encoding="utf-8").read().splitlines()
+        self.assertEqual(steps[0], "# #1 Big: one: next steps")
+        self.assertEqual(steps[2], "1. [#2 Part](0002 Part.md) - open")
+        top = open(os.path.join(folder, "Next steps.md"), encoding="utf-8").read()
+        self.assertIn("1. [#1 Big: one](Features/0001 Big one.md) - open", top)
+        self.assertNotIn("#2", top)
+        self.assertIn("- [#4 Later](Features/0004 Later.md) - postponed",
+                      open(os.path.join(folder, "Postponed.md"), encoding="utf-8").read())
 
     # --- dump ---
     def test_dump_and_rebuild(self):
@@ -1217,8 +1357,8 @@ class TrackTest(unittest.TestCase):
         self.assertEqual(report["import"], {"detected": False})
         items = report["items"]
         self.assertEqual((items["total"], items["deleted"]), (5, 1))  # the deleted one only as deleted
-        self.assertEqual(items["by_status"], {"draft": 0, "open": 0, "doing": 1, "done": 3, "dropped": 1})
-        self.assertEqual(items["by_type"]["bug"], {"total": 2, "by_status": {"draft": 0, "open": 0, "doing": 0, "done": 2, "dropped": 0}})
+        self.assertEqual(items["by_status"], {"draft": 0, "open": 0, "doing": 1, "postponed": 0, "done": 3, "dropped": 1})
+        self.assertEqual(items["by_type"]["bug"], {"total": 2, "by_status": {"draft": 0, "open": 0, "doing": 0, "postponed": 0, "done": 2, "dropped": 0}})
         done = report["completion"]["done"]
         self.assertEqual(done["time"]["all"], {"unit": "minutes", "count": 2, "imported": 0, "mean": 1080.5, "median": 1080.5,
                                                "mode": [1, 2160], "mode_count": 1, "min": 1, "max": 2160})  # 1 minute and 1.5 days
@@ -1308,7 +1448,7 @@ class TrackTest(unittest.TestCase):
         report = self.report()
         self.assertEqual(report["import"], {"detected": False})
         items = report["items"]
-        open_only = lambda n: {"total": n, "by_status": {"draft": 0, "open": n, "doing": 0, "done": 0, "dropped": 0}}
+        open_only = lambda n: {"total": n, "by_status": {"draft": 0, "open": n, "doing": 0, "postponed": 0, "done": 0, "dropped": 0}}
         self.assertEqual(items["by_subject"], {"Alpha": open_only(2), "Beta": open_only(1)})
         self.assertEqual((items["reopened"], items["ranked"], items["unranked"]), (1, 1, 2))
         steps = report["status_times"]

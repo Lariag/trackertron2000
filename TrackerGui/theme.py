@@ -10,7 +10,7 @@ TEXT = "#e6e8ec"
 MUTED = "#8a919e"
 
 TYPE_COLORS = {"spec": "#3ecf8e", "feature": "#4f8cff", "bug": "#ff5f6d", "debt": "#c58fff", "problem": "#ffb44f"}
-STATUS_COLORS = {"draft": MUTED, "open": TEXT, "doing": "#4fd1a1", "done": "#5f6b7a", "dropped": "#5f6b7a"}
+STATUS_COLORS = {"draft": MUTED, "open": TEXT, "doing": "#4fd1a1", "postponed": "#c9a26b", "done": "#5f6b7a", "dropped": "#5f6b7a"}
 
 
 def color(name, table):

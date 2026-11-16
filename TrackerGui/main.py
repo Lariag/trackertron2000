@@ -50,6 +50,7 @@ class MainWindow(QMainWindow):
         self.items.export_requested.connect(self.export)
         self.items.report_requested.connect(lambda: ReportDialog(self, self.tracker).show())
         self.view.changed.connect(self.items.refresh)
+        self.view.open_requested.connect(self._open_item)
         self.view.error.connect(lambda message: self.statusBar().showMessage(message, 6000))
 
         QShortcut(QKeySequence.New, self, activated=self.new_item)
@@ -61,6 +62,12 @@ class MainWindow(QMainWindow):
         if not self.settings.contains("split"):
             self.split.setSizes([560, 840])
         self.items.refresh()
+
+    # Open an item named by a link (a parent, a child): selected in the list, or shown alone when the
+    # filters hide it.
+    def _open_item(self, item_id):
+        if not self.items.select(item_id):
+            self._on_selected(item_id)
 
     def _on_selected(self, item_id):
         if not self.view.show_item(item_id, deleted=self.items.show_deleted.isChecked()):
@@ -101,12 +108,13 @@ class MainWindow(QMainWindow):
         if box.clickedButton() is open_button:
             QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
-    # Alt+Up/Down: one step in the ranked order (an unranked item enters it at the end).
+    # Alt+Up/Down: one step in the item's ranked list (an unranked item enters it at the end).
     def _move_rank(self, item_id, delta):
         row = next((r for r in self.items.model.rows if r["item_id"] == item_id), None)
         if row is None or row["status"] not in ("open", "doing"):
             return
-        ranked = [r for r in self.items.all_rows if r["rank"] is not None]
+        # Its list: the children of its parent, or the top level.
+        ranked = [r for r in self.items.all_rows if r["rank"] is not None and r["parent"] == row["parent"]]
         position = row["rank"] if row["rank"] is not None else len(ranked) + 1
         target = max(1, position + delta)
         try:

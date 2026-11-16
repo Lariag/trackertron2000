@@ -4,6 +4,8 @@ writing action locked in its place. Edit mode writes: header fields save as soon
 committed, the body is a plain editor that saves on Ctrl+S (or when leaving the item or the mode,
 after asking), notes are added with Ctrl+Enter, and the actions (done, drop, delete...) are one
 click each. In both, the sections outline jumps to a heading."""
+import html
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -38,12 +40,30 @@ def note_markdown(note):
     return f"**{note['date']}** — {mark}{note['expanded_text']}"
 
 
+
+# The parent and children line of an item, as rich text with each one a link (its id): the parent with its
+# title, then the children in the next order, each with its rank and status. Empty when it has neither.
+def family_text(item):
+    link = lambda item_id, text: f'<a href="{item_id}">{html.escape(text)}</a>'
+    parts = []
+    if item.get("parent") is not None:
+        parts.append("parent " + link(item["parent"], item.get("expanded_parent") or f"#{item['parent']}"))
+    kids = item.get("children") or []
+    if kids:
+        rank = lambda kid: f"{kid['rank']}. " if kid["rank"] is not None else ""
+        parts.append("children: " + ", ".join(
+            rank(kid) + link(kid["item_id"], f"#{kid['item_id']} {kid['title']}") + f" ({kid['status']})" for kid in kids))
+    return "<br>".join(parts)
+
+
 class ItemView(QWidget):
     """Shows and edits one item through the tracker. Emits `changed()` after any write so the list
     can refresh, and `error(message)` for the status bar."""
 
     changed = Signal()
     error = Signal(str)
+    # An item to open, from a link in the parent and children line.
+    open_requested = Signal(int)
 
     def __init__(self, tracker):
         super().__init__()
@@ -100,13 +120,22 @@ class ItemView(QWidget):
         self.rank = QSpinBox(toolTip="Position in the next order; 0 = backlog", specialValueText="backlog")
         self.rank.setRange(0, 999)
         self.rank.editingFinished.connect(self._set_rank)
+        self.parent_id = QSpinBox(toolTip="The parent item's id; 0 = none", specialValueText="none")
+        self.parent_id.setRange(0, 999999)
+        self.parent_id.editingFinished.connect(self._set_parent)
         self.dates = QLabel(objectName="muted")
-        for label, widget in (("type", self.type), ("status", self.status), ("subject", self.subject), ("rank", self.rank)):
+        for label, widget in (("type", self.type), ("status", self.status), ("subject", self.subject), ("rank", self.rank),
+                              ("parent", self.parent_id)):
             fields.addWidget(heading(label.upper()))
             fields.addWidget(widget)
         fields.addStretch()
         fields.addWidget(self.dates)
         layout.addLayout(fields)
+
+        # The parent and the children, as links that open them.
+        self.family = QLabel(objectName="muted", wordWrap=True, textFormat=Qt.RichText)
+        self.family.linkActivated.connect(lambda link: self.open_requested.emit(int(link)))
+        layout.addWidget(self.family)
 
         # Body: outline | editor | preview, then notes below.
         body_split = QSplitter(Qt.Horizontal)
@@ -215,6 +244,8 @@ class ItemView(QWidget):
             self.notes.setMarkdown("")
             self.outline.clear()
             self.dates.setText("")
+            self.family.setText("")
+            self.family.setVisible(False)
             self._apply_mode()
             self._loading = False
             self._set_dirty(False)
@@ -225,6 +256,9 @@ class ItemView(QWidget):
         self.status.setCurrentText(item["status"])
         self.subject.setText(item["subject"])
         self.rank.setValue(item["rank"] or 0)
+        self.parent_id.setValue(item["parent"] or 0)
+        self.family.setText(family_text(item))
+        self.family.setVisible(bool(self.family.text()))
         closed = f"   closed {item['closed']}" if item["closed"] else ""
         deleted = "   DELETED" if item["deleted"] else ""
         self.dates.setText(f"created {item['created']}{closed}   v{item['version']} {item['changed']}{deleted}")
@@ -250,7 +284,8 @@ class ItemView(QWidget):
         item = self.item
         editing = self.editing and item is not None
         self.title.setReadOnly(not editing)
-        for widget in (self.type, self.status, self.subject, self.add_section_button, self.delete_button, self.restore_button):
+        for widget in (self.type, self.status, self.subject, self.parent_id, self.add_section_button, self.delete_button,
+                       self.restore_button):
             widget.setEnabled(editing)
         self.rank.setEnabled(editing and item["status"] in ("open", "doing"))
         self.done_button.setEnabled(editing and item["status"] not in CLOSED)
@@ -347,6 +382,11 @@ class ItemView(QWidget):
         if self._loading or not self.item or self.item[field] == value:
             return
         self._write(lambda: self.tracker.set(self.item["item_id"], **{field: value}))
+
+    def _set_parent(self):
+        if self._loading or not self.item or (self.item["parent"] or 0) == self.parent_id.value():
+            return
+        self._write(lambda: self.tracker.set(self.item["item_id"], parent=self.parent_id.value()))
 
     def _set_rank(self):
         if self._loading or not self.item or (self.item["rank"] or 0) == self.rank.value():

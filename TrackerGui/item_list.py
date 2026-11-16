@@ -1,5 +1,6 @@
 """The left pane: the items as a table with filters (search, type and status chips, subject,
-open questions, closed/deleted) and two orders: by id, or the "next" order with rank moves. The search is the
+open questions, closed/deleted) and two orders: by id, or the "next" order with rank moves, where each child follows
+its parent, indented. The search is the
 CLI's (`list --search`), asked a moment after typing stops; the other filters are instant."""
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
@@ -43,6 +44,8 @@ class ItemModel(QAbstractTableModel):
                 return "" if row["rank"] is None else str(row["rank"])
             if column == "id":
                 return str(row["item_id"])
+            if column == "title" and row.get("depth"):
+                return "    " * (row["depth"] - 1) + "\u21b3 " + row["title"]
             return row[column]
         if role == Qt.ForegroundRole:
             if column == "type":
@@ -59,6 +62,26 @@ class ItemModel(QAbstractTableModel):
 
     def item_id_at(self, row_index):
         return self.rows[row_index]["item_id"] if 0 <= row_index < len(self.rows) else None
+
+
+# The next order of one list's items: doing first, then by rank, the unranked last, by id.
+def next_key(row):
+    return row["status"] != "doing", row["rank"] is None, row["rank"] or 0, row["item_id"]
+
+
+# `rows` in the next order as a tree: each child right after its parent (ranked among its siblings),
+# each row a copy with its `depth` (0 at the top level). The chain of parents comes from `by_id`, every
+# loaded row, so a child keeps its place even when its parent is filtered out.
+def next_tree_order(rows, by_id):
+    def chain(row):
+        keys = []
+        while row is not None:
+            keys.append(next_key(row))
+            row = by_id.get(row["parent"])
+        return keys[::-1]
+    keyed = [(chain(row), row) for row in rows]
+    keyed.sort(key=lambda pair: pair[0])
+    return [dict(row, depth=len(keys) - 1) for keys, row in keyed]
 
 
 class ItemList(QWidget):
@@ -109,7 +132,7 @@ class ItemList(QWidget):
         self.subject.currentIndexChanged.connect(self.apply_filters)
         row.addWidget(self.subject)
         self.order = QToolButton(text="Next order", checkable=True, checked=True,
-                                 toolTip="Doing first, then open items by rank; the rest after, by id")
+                                 toolTip="Doing first, then open items by rank; the rest after, by id. Children follow their parent")
         self.order.toggled.connect(self.apply_filters)
         row.addWidget(self.order)
         self.only_questions = QToolButton(text="\u2753 Questions", checkable=True,
@@ -205,7 +228,7 @@ class ItemList(QWidget):
                 continue
             rows.append(row)
         if self.order.isChecked():
-            rows.sort(key=lambda r: (r["status"] != "doing", r["rank"] is None, r["rank"] or 0, r["item_id"]))
+            rows = next_tree_order(rows, {row["item_id"]: row for row in self.all_rows})
         keep = self.current_id()
         self.model.set_rows(rows)
         if keep is not None and not self.select(keep):

@@ -9,7 +9,7 @@ import sys
 TRACK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Tracker", "track.py")
 
 TYPES = ("spec", "feature", "bug", "debt", "problem")
-STATUSES = ("draft", "open", "doing", "done", "dropped")
+STATUSES = ("draft", "open", "doing", "postponed", "done", "dropped")
 CLOSED = ("done", "dropped")
 
 

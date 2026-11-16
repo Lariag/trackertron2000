@@ -6,7 +6,8 @@ is the reference; this file is the only thing that touches the database.
 
 Nothing is ever overwritten or physically deleted: every change to an item inserts a new row in
 `versions` (the latest is the item), a delete is a version flagged `deleted`, notes are append-only.
-Only the rank order lives outside the versions (it is a position, not part of the document)."""
+Only the rank order lives outside the versions (it is a position, not part of the document). An item
+may have a parent (one item, any type): its rank is then a position among its parent's children."""
 import argparse
 import functools
 import json
@@ -22,12 +23,14 @@ from collections import Counter
 from datetime import datetime, timedelta
 
 TYPES = ("spec", "feature", "bug", "debt", "problem")
-STATUSES = ("draft", "open", "doing", "done", "dropped")
+STATUSES = ("draft", "open", "doing", "postponed", "done", "dropped")
 CLOSED = ("done", "dropped")
 RANKABLE = ("open", "doing")
-FIELDS = ("title", "type", "status", "subject", "rank", "body")
+# The statuses a spec cannot have: a spec is an idea (draft) or validated (open), never put off.
+NOT_FOR_SPECS = ("postponed",)
+FIELDS = ("title", "type", "status", "subject", "rank", "parent", "body")
 # The columns a version row carries; an update copies the latest row and changes some of these.
-VERSIONED = ("type", "status", "subject", "title", "body", "closed", "deleted")
+VERSIONED = ("type", "status", "subject", "title", "body", "closed", "deleted", "parent")
 # What a version row says of its item, every column but the row's own id (which names no item).
 VERSION_COLUMNS = ("item_id", "version", "changed") + VERSIONED
 
@@ -68,6 +71,7 @@ CREATE TABLE IF NOT EXISTS versions (
     body TEXT NOT NULL DEFAULT '',
     closed TEXT,
     deleted INTEGER NOT NULL DEFAULT 0,
+    parent INTEGER,
     UNIQUE (item_id, version)
 );
 CREATE TABLE IF NOT EXISTS notes (
@@ -123,8 +127,17 @@ def connect(db_path):
         with open(dump_path(db_path), encoding="utf-8") as f:
             conn.executescript(f.read())
     conn.executescript(SCHEMA)
+    ensure_parent_column(conn)
     ensure_latest_view(conn)
     return conn
+
+
+# Give a database made before parents existed its `parent` column (empty: no item has one), once.
+def ensure_parent_column(conn):
+    columns = [row["name"] for row in conn.execute("PRAGMA table_info(versions)")]
+    if "parent" not in columns:
+        conn.execute("ALTER TABLE versions ADD COLUMN parent INTEGER")
+        conn.commit()
 
 
 # Create the `latest` view, or replace one of another definition (a database made when it was `v.*`, which put the
@@ -198,8 +211,14 @@ def new_version(conn, item_id, changes):
         return False
     values = {column: row[column] for column in VERSIONED}
     values.update(changes)
+    if "status" in changes or "type" in changes:
+        check_type_status(values["type"], values["status"])
     if "body" in changes or "type" in changes:
         check_template(values["type"], values["body"])
+    if "parent" in changes:
+        check_parent(conn, item_id, values["parent"])
+        # A rank is a position among the parent's children: another parent, another list.
+        conn.execute("DELETE FROM ranks WHERE item_id = ?", (item_id,))
     columns = ", ".join(VERSIONED)
     marks = ", ".join("?" for _ in VERSIONED)
     conn.execute(
@@ -259,6 +278,47 @@ def check_status(value):
     return value
 
 
+# Refuse a status the item's type cannot have.
+def check_type_status(item_type, status):
+    if item_type == "spec" and status in NOT_FOR_SPECS:
+        raise TrackError(f"a spec cannot be {status}")
+
+
+# A parent as `set` receives it: an id (`12`, `#12`), or 0 / none for no parent.
+def parent_value(text):
+    if text.strip().lower() in ("0", "none", ""):
+        return None
+    match = ITEM_ID.fullmatch(text.strip())
+    if not match:
+        raise TrackError(f"invalid parent '{text}' (expected an id, or 0 for none)")
+    return int(match.group(1))
+
+
+# Refuse a parent that is missing or deleted, the item itself, or one of its descendants (a loop).
+def check_parent(conn, item_id, parent):
+    if parent is None:
+        return
+    if parent == item_id:
+        raise TrackError(f"#{item_id} cannot be its own parent")
+    get_item(conn, parent)
+    # Walk up from the new parent: meeting the item means the parent is under it.
+    current = parent
+    while current is not None:
+        if current == item_id:
+            raise TrackError(f"#{parent} is under #{item_id}: an item cannot be the child of its own descendant")
+        current = conn.execute("SELECT parent FROM latest WHERE item_id = ?", (current,)).fetchone()["parent"]
+
+
+# The live children of an item, by id.
+def children(conn, item_id):
+    return conn.execute("SELECT * FROM latest WHERE deleted = 0 AND parent = ? ORDER BY item_id", (item_id,)).fetchall()
+
+
+# The status column's width for a set of rows: 7, wider only when a longer status is among them.
+def status_width(rows):
+    return max([7] + [len(row["status"]) for row in rows])
+
+
 # The subject column's width for a set of rows: at least 12, and always wide enough to leave two
 # spaces between the longest subject and the title, so a subject with spaces never runs into it.
 def subject_width(rows):
@@ -266,8 +326,8 @@ def subject_width(rows):
 
 
 # One item, one line: id, type, status, subject, title.
-def format_line(row, prefix="", width=12):
-    return (f"{prefix}#{row['item_id']:<4} {row['type']:<8} {row['status']:<7} "
+def format_line(row, prefix="", width=12, status=7):
+    return (f"{prefix}#{row['item_id']:<4} {row['type']:<8} {row['status']:<{status}} "
             f"{row['subject']:<{width}} {row['title']}")
 
 
@@ -370,15 +430,19 @@ def emit_json(args, data):
     return True
 
 
-# Give the ranked open/doing items consecutive ranks 1..k in their current order, dropping the
-# rank of anything that can no longer hold one (closed, deleted).
+# Give the ranked open/doing items consecutive ranks 1..k in their current order, one list per
+# parent (the top level is the list of the items without one), dropping the rank of anything that
+# can no longer hold one (closed, postponed, deleted).
 def renumber(conn):
     conn.execute(
         "DELETE FROM ranks WHERE item_id NOT IN "
         "(SELECT item_id FROM latest WHERE deleted = 0 AND status IN (?, ?))", RANKABLE)
-    rows = conn.execute("SELECT item_id FROM ranks ORDER BY rank, item_id").fetchall()
-    for position, row in enumerate(rows, start=1):
-        conn.execute("UPDATE ranks SET rank = ? WHERE item_id = ?", (position, row["item_id"]))
+    rows = conn.execute("SELECT r.item_id, l.parent FROM ranks r JOIN latest l ON l.item_id = r.item_id "
+                        "ORDER BY r.rank, r.item_id").fetchall()
+    positions = Counter()
+    for row in rows:
+        positions[row["parent"]] += 1
+        conn.execute("UPDATE ranks SET rank = ? WHERE item_id = ?", (positions[row["parent"]], row["item_id"]))
 
 
 # What a rank write says it wrote: the item's position, or the backlog for 0.
@@ -386,7 +450,8 @@ def rank_line(item_id, position):
     return f"#{item_id} rank {position}" if position else f"#{item_id} backlog"
 
 
-# Put the item at position `position` of the ranked list (0 = out of the list), shifting the rest.
+# Put the item at position `position` of its ranked list, its parent's or the top level's (0 = out
+# of the list), shifting the rest.
 def set_rank(conn, item_id, position):
     row = get_item(conn, item_id)
     if position < 0:
@@ -397,14 +462,15 @@ def set_rank(conn, item_id, position):
         return
     if row["status"] not in RANKABLE:
         raise TrackError(f"#{item_id} is {row['status']}; only open/doing items can be ranked")
-    # Shift everything at or after the target position, then drop it in.
-    conn.execute("UPDATE ranks SET rank = rank + 1 WHERE rank >= ?", (position,))
+    # Shift everything of the same list at or after the target position, then drop it in.
+    conn.execute("UPDATE ranks SET rank = rank + 1 WHERE rank >= ? AND item_id IN "
+                 "(SELECT item_id FROM latest WHERE parent IS ?)", (position, row["parent"]))
     conn.execute("INSERT INTO ranks (item_id, rank) VALUES (?, ?)", (item_id, position))
     renumber(conn)
 
 
 # Move an item to done/dropped: closed date set, rank cleared, optional final note; warns when
-# questions are left unanswered.
+# questions are left unanswered or children open (a parent closes only by hand, and alone).
 def close_item(conn, item_id, status, final_note):
     row = get_item(conn, item_id)
     if row["status"] == status:
@@ -419,6 +485,9 @@ def close_item(conn, item_id, status, final_note):
     if still_open:
         count = "an open question" if len(still_open) == 1 else f"{len(still_open)} open questions"
         warn(f"#{item_id} is closed with {count}: {', '.join(still_open)}")
+    open_children = [f"#{child['item_id']}" for child in children(conn, item_id) if child["status"] not in CLOSED]
+    if open_children:
+        warn(f"#{item_id} is closed with open children: {', '.join(open_children)}")
 
 
 # Append a note and return its id; its references are checked like a body's, as a warning.
@@ -714,11 +783,11 @@ def print_rows(args, rows, prefix=lambda row: ""):
         extra = (lambda row: {"section": item_section(row, title)}) if title else (lambda row: {})
         emit_json(args, [dict(row, **extra(row)) for row in rows])
         return
-    width = subject_width(rows)
+    width, status = subject_width(rows), status_width(rows)
     for position, row in enumerate(rows):
         if title and position > 0:
             print()
-        print(format_line(row, prefix(row), width))
+        print(format_line(row, prefix(row), width, status))
         if not title:
             continue
         content = item_section(row, title)
@@ -732,12 +801,38 @@ def print_rows(args, rows, prefix=lambda row: ""):
 
 # --- commands ---------------------------------------------------------------------------------
 
-def cmd_next(conn, args):
-    rows = conn.execute(
-        "SELECT * FROM latest WHERE deleted = 0 AND "
+# The next order of one list (the children of `parent`, None for the top level): doing first, then
+# the ranked open items by rank.
+def next_list(conn, parent):
+    return conn.execute(
+        "SELECT * FROM latest WHERE deleted = 0 AND parent IS ? AND "
         "(status = 'doing' OR (status = 'open' AND rank IS NOT NULL)) "
-        "ORDER BY status = 'doing' DESC, rank IS NULL, rank, item_id LIMIT ?", (args.n,)).fetchall()
-    print_rows(args, rows, lambda row: f"{row['rank']:>2}. " if row["rank"] is not None else " -. ")
+        "ORDER BY status = 'doing' DESC, rank IS NULL, rank, item_id", (parent,)).fetchall()
+
+
+# The rows `next` shows, each with its `depth`: the first `limit` items of a list, each followed by
+# what comes next inside it (its doing children, then its first ranked one), down every level.
+def next_rows(conn, parent, limit=None, depth=0):
+    rows = next_list(conn, parent)
+    if limit is not None:
+        rows = rows[:limit]
+    else:
+        # Inside an item: the started children, then the one to start next.
+        doing = [row for row in rows if row["status"] == "doing"]
+        rows = doing + [row for row in rows if row["status"] != "doing"][:1]
+    shown = []
+    for row in rows:
+        shown.append(dict(row, depth=depth))
+        shown += next_rows(conn, row["item_id"], depth=depth + 1)
+    return shown
+
+
+def cmd_next(conn, args):
+    if args.id is not None:
+        get_item(conn, args.id)
+    rows = next_rows(conn, args.id, args.n)
+    rank = lambda row: f"{row['rank']:>2}. " if row["rank"] is not None else " -. "
+    print_rows(args, rows, lambda row: "    " * row["depth"] + rank(row))
     return False
 
 
@@ -754,6 +849,9 @@ def cmd_list(conn, args):
     if args.subject:
         where.append("subject = ? COLLATE NOCASE")
         params.append(args.subject)
+    if args.parent is not None:
+        where.append("parent = ?")
+        params.append(args.parent)
     sql = "SELECT * FROM latest WHERE " + " AND ".join(where) + " ORDER BY item_id"
     rows = conn.execute(sql, params).fetchall()
     notes = notes_texts(conn)
@@ -785,17 +883,26 @@ def cmd_show(conn, args):
         for note in notes:
             note["expanded_text"] = expand_references(conn, note["text"])
         if args.json:
-            row = dict(row, expanded_body=expanded_body)
+            parent = expand_references(conn, f"#{row['parent']}") if row["parent"] is not None else None
+            row = dict(row, expanded_body=expanded_body, expanded_parent=parent)
         else:
             row = dict(row, body=expanded_body)
             notes = [dict(note, text=note["expanded_text"]) for note in notes]
-    if emit_json(args, dict(row, notes=notes)):
+    kids = sorted((dict(kid) for kid in children(conn, args.id)), key=next_order)
+    if emit_json(args, dict(row, notes=notes, children=kids)):
         return False
     rank = f"  rank {row['rank']}" if row["rank"] is not None else ""
     closed = f"  closed {row['closed']}" if row["closed"] else ""
     deleted = "  DELETED" if row["deleted"] else ""
     print(f"#{row['item_id']} {row['type']} {row['status']}{rank}  [{row['subject']}]  {row['title']}{deleted}")
     print(f"created {row['created']}{closed}  v{row['version']} {row['changed']}")
+    if row["parent"] is not None:
+        print(f"parent {expand_references(conn, '#' + str(row['parent']))}")
+    if kids:
+        print("children:")
+        width, status = subject_width(kids), status_width(kids)
+        for kid in kids:
+            print(format_line(kid, f"  {kid['rank']:>2}. " if kid["rank"] is not None else "   -. ", width, status))
     if row["body"]:
         print()
         print(row["body"])
@@ -812,11 +919,12 @@ def cmd_history(conn, args):
         f"SELECT {', '.join(VERSION_COLUMNS)} FROM versions WHERE item_id = ? ORDER BY version", (args.id,)).fetchall()
     if emit_json(args, rows):
         return False
-    width = subject_width(rows)
+    width, status = subject_width(rows), status_width(rows)
     for row in rows:
         deleted = "  DELETED" if row["deleted"] else ""
-        print(f"v{row['version']:<3} {row['changed']}  {row['type']:<8} {row['status']:<7} "
-              f"{row['subject']:<{width}} {row['title']}{deleted}")
+        parent = f"  parent #{row['parent']}" if row["parent"] is not None else ""
+        print(f"v{row['version']:<3} {row['changed']}  {row['type']:<8} {row['status']:<{status}} "
+              f"{row['subject']:<{width}} {row['title']}{deleted}{parent}")
     return False
 
 
@@ -887,14 +995,17 @@ def cmd_add(conn, args):
     status = check_status(args.status)
     if status in CLOSED:
         raise TrackError("a new item cannot be done or dropped")
+    check_type_status(args.type, status)
+    if args.parent is not None:
+        get_item(conn, args.parent)
     body = read_text(args.body, args.body_file) or template_body(args.type)
     check_template(args.type, body)
     cur = conn.execute("INSERT INTO items (created) VALUES (?)", (today(),))
     item_id = cur.lastrowid
     conn.execute(
-        "INSERT INTO versions (item_id, version, changed, type, status, subject, title, body) "
-        "VALUES (?, 1, ?, ?, ?, ?, ?, ?)",
-        (item_id, now(), args.type, status, args.subject or "", args.title, body))
+        "INSERT INTO versions (item_id, version, changed, type, status, subject, title, body, parent) "
+        "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)",
+        (item_id, now(), args.type, status, args.subject or "", args.title, body, args.parent))
     if args.rank:
         set_rank(conn, item_id, args.rank)
     warn_references(conn, body, "body")
@@ -1115,6 +1226,8 @@ def cmd_set(conn, args):
         elif field == "rank":
             rank = int(value)
             continue
+        elif field == "parent":
+            value = parent_value(value)
         elif field == "body":
             # `body=@PATH` reads a file (`@-` stdin); `body=-` reads stdin as well.
             body_inline = not value.startswith("@") and value != STDIN
@@ -1156,6 +1269,9 @@ def cmd_delete(conn, args):
     mentioned_by = [f"#{row['item_id']}" for row in rows if args.id in mentioned_ids(row["body"])]
     if mentioned_by:
         warn(f"#{args.id} is still mentioned by {', '.join(mentioned_by)}")
+    kids = [f"#{kid['item_id']}" for kid in children(conn, args.id)]
+    if kids:
+        warn(f"#{args.id} still has children, now out of `next`: {', '.join(kids)}")
     return True
 
 
@@ -1547,15 +1663,43 @@ def safe_name(title):
     return re.sub(r"\s+", " ", cleaned)[:60] or "untitled"
 
 
-# One line of an index file: the item's title as a link to its file, with its status and subject.
-def export_line(row, rank=None):
+# One line of an index file: the item's title as a link to its file (`path`, relative to the index),
+# with its status and subject.
+def export_line(row, path, rank=None):
     prefix = f"{rank}. " if rank else "- "
     subject = f" *{row['subject']}*" if row["subject"] else ""
-    return f"{prefix}[#{row['item_id']} {row['title']}]({export_path(row)}) - {row['status']}{subject}"
+    return f"{prefix}[#{row['item_id']} {row['title']}]({path}) - {row['status']}{subject}"
 
 
-def export_path(row):
-    return f"{EXPORT_FOLDERS[row['type']]}/{row['item_id']:04d} {safe_name(row['title'])}.md"
+# Each item's file in the export, {item_id: path}: an item without a parent in its type's folder, a
+# child inside a folder named like its parent's file, next to it (whatever the child's type).
+def export_paths(rows):
+    by_id = {row["item_id"]: row for row in rows}
+    paths = {}
+
+    def path(row):
+        if row["item_id"] not in paths:
+            parent = by_id.get(row["parent"])
+            folder = path(parent)[:-len(".md")] if parent else EXPORT_FOLDERS[row["type"]]
+            paths[row["item_id"]] = f"{folder}/{row['item_id']:04d} {safe_name(row['title'])}.md"
+        return paths[row["item_id"]]
+    for row in rows:
+        path(row)
+    return paths
+
+
+# The next order of items of one list: doing first, then by rank, the unranked last, by id.
+def next_order(row):
+    return row["status"] != "doing", row["rank"] is None, row["rank"] or 0, row["item_id"]
+
+
+# The lines of a Next steps file for `rows` (one list): the ranked and doing items in order, then the
+# backlog; the links are relative to `base`, the folder the file is in ("" for the export's root).
+def next_steps_lines(rows, paths, base=""):
+    link = lambda row: paths[row["item_id"]][len(base) + 1:] if base else paths[row["item_id"]]
+    ranked = sorted((r for r in rows if r["status"] in RANKABLE), key=next_order)
+    return ([export_line(r, link(r), r["rank"]) for r in ranked if r["rank"] is not None or r["status"] == "doing"]
+            + [""] + ["## Backlog"] + [export_line(r, link(r)) for r in ranked if r["rank"] is None and r["status"] != "doing"])
 
 
 # One item's file: a header with its fields, the body, the notes.
@@ -1576,30 +1720,41 @@ def export_item(row, notes):
 
 
 # Write every latest, non-deleted item under a new `tracker_export_<timestamp>` folder in `parent`:
-# one file per item by type, plus the index files shaped like the spec lists (Next steps, Done,
-# Potential problems, Debt, Drafts). Returns the folder.
+# one file per item by type (a child inside its parent's folder), plus the index files shaped like the
+# spec lists (Next steps, Done, Potential problems, Debt, Drafts, Postponed) and, in each parent's
+# folder, the Next steps of its children. Returns the folder.
 def export_all(conn, parent):
     folder = os.path.join(parent, EXPORT_PREFIX + datetime.now().strftime("%Y-%m-%d_%H%M%S"))
     rows = conn.execute("SELECT * FROM latest WHERE deleted = 0 ORDER BY item_id").fetchall()
+    paths = export_paths(rows)
     for name in EXPORT_FOLDERS.values():
         os.makedirs(os.path.join(folder, name), exist_ok=True)
+
+    def write(path, text):
+        os.makedirs(os.path.dirname(os.path.join(folder, path)), exist_ok=True)
+        with open(os.path.join(folder, path), "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
     for row in rows:
-        notes = item_notes(conn, row["item_id"])
-        with open(os.path.join(folder, export_path(row)), "w", encoding="utf-8", newline="\n") as f:
-            f.write(export_item(row, notes))
-    ranked = sorted((r for r in rows if r["status"] in RANKABLE),
-                    key=lambda r: (r["status"] != "doing", r["rank"] is None, r["rank"] or 0, r["item_id"]))
+        write(paths[row["item_id"]], export_item(row, item_notes(conn, row["item_id"])))
+    line = lambda row: export_line(row, paths[row["item_id"]])
+    # An item whose parent is not exported (deleted) is at the top level, as its file is.
+    top = [r for r in rows if r["parent"] not in paths]
     indexes = {
-        "Next steps.md": ("# Next steps", [export_line(r, r["rank"]) for r in ranked if r["rank"] is not None or r["status"] == "doing"]
-                          + [""] + ["## Backlog"] + [export_line(r) for r in ranked if r["rank"] is None and r["status"] != "doing"]),
-        "Drafts.md": ("# Drafts", [export_line(r) for r in rows if r["status"] == "draft"]),
-        "Potential problems.md": ("# Potential problems", [export_line(r) for r in rows if r["type"] == "problem" and r["status"] not in CLOSED]),
-        "Debt.md": ("# Debt", [export_line(r) for r in rows if r["type"] == "debt" and r["status"] not in CLOSED]),
-        "Done.md": ("# Done", [export_line(r) + f" ({r['closed']})" for r in rows if r["status"] in CLOSED]),
+        "Next steps.md": ("# Next steps", next_steps_lines(top, paths)),
+        "Drafts.md": ("# Drafts", [line(r) for r in rows if r["status"] == "draft"]),
+        "Postponed.md": ("# Postponed", [line(r) for r in rows if r["status"] == "postponed"]),
+        "Potential problems.md": ("# Potential problems", [line(r) for r in rows if r["type"] == "problem" and r["status"] not in CLOSED]),
+        "Debt.md": ("# Debt", [line(r) for r in rows if r["type"] == "debt" and r["status"] not in CLOSED]),
+        "Done.md": ("# Done", [line(r) + f" ({r['closed']})" for r in rows if r["status"] in CLOSED]),
     }
+    for row in rows:
+        kids = [r for r in rows if r["parent"] == row["item_id"]]
+        if kids:
+            base = paths[row["item_id"]][:-len(".md")]
+            indexes[f"{base}/Next steps.md"] = (f"# #{row['item_id']} {row['title']}: next steps",
+                                                next_steps_lines(kids, paths, base))
     for name, (title, lines) in indexes.items():
-        with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as f:
-            f.write(title + "\n\n" + "\n".join(lines) + "\n")
+        write(name, title + "\n\n" + "\n".join(lines) + "\n")
     return folder
 
 
@@ -1628,7 +1783,9 @@ def build_parser():
     p.add_argument("--language", required=True, choices=LANGUAGES, help="the language of the project's content")
     p.set_defaults(func=cmd_init)
 
-    p = sub.add_parser("next", help="the ranked list: doing first, then open by rank")
+    p = sub.add_parser("next", help="the ranked list: doing first, then open by rank; each item followed by its doing "
+                                    "children and its first ranked one; with an id, that item's children")
+    p.add_argument("id", type=item_id, nargs="?", help="list this item's children instead of the top level")
     p.add_argument("-n", type=int, default=10)
     p.add_argument("--section", metavar="TITLE", help="each item followed by that section's content")
     p.set_defaults(func=cmd_next)
@@ -1641,6 +1798,7 @@ def build_parser():
     p.add_argument("--deleted", action="store_true", help="the deleted items instead")
     p.add_argument("--search", metavar="TEXT", help="every word must appear in title, subject, body or notes")
     p.add_argument("--mentions", type=item_id, metavar="ID", help="only items whose body mentions #ID")
+    p.add_argument("--parent", type=item_id, metavar="ID", help="only the children of #ID")
     p.add_argument("--section", metavar="TITLE", help="each item followed by that section's content")
     p.set_defaults(func=cmd_list)
 
@@ -1668,7 +1826,8 @@ def build_parser():
     p.add_argument("--status", default="open")
     p.add_argument("--body")
     p.add_argument("--body-file", help="'-' reads stdin")
-    p.add_argument("--rank", type=int)
+    p.add_argument("--rank", type=int, help="position among its parent's children, or in the top level")
+    p.add_argument("--parent", type=item_id, metavar="ID")
     p.set_defaults(func=cmd_add)
 
     p = sub.add_parser("sections", help="the body's markdown headings, one per line; --check: the items off their type's sections")
@@ -1727,7 +1886,7 @@ def build_parser():
     p = sub.add_parser("questions", help="every unanswered question of the live items")
     p.set_defaults(func=cmd_questions)
 
-    p = sub.add_parser("set", help="change fields: title type status subject rank body (body=@file, body=@- reads stdin)")
+    p = sub.add_parser("set", help="change fields: title type status subject rank parent body (parent=0: none; body=@file, body=@- reads stdin)")
     p.add_argument("id", type=item_id)
     p.add_argument("assignments", nargs="+", metavar="field=value")
     p.add_argument("--if-version", type=int, metavar="N", help="refuse unless the item is at version N")
@@ -1751,7 +1910,7 @@ def build_parser():
     p.add_argument("id", type=item_id)
     p.set_defaults(func=cmd_restore)
 
-    p = sub.add_parser("rank", help="insert at position N of the ranked list (0 = backlog)")
+    p = sub.add_parser("rank", help="insert at position N of its ranked list, its parent's or the top level (0 = backlog)")
     p.add_argument("id", type=item_id)
     p.add_argument("position", type=int)
     p.set_defaults(func=cmd_rank)
