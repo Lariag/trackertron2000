@@ -1,0 +1,4 @@
+# The launchers' line breaks: the POSIX one needs LF (bash reads a CR as part of each command), the
+# .bat ones CRLF (cmd misreads labels and goto in files with LF line breaks).
+track text eol=lf
+*.bat text eol=crlf

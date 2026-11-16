@@ -6,9 +6,10 @@ command-line tool that prints a few lines per question. "What is next?" or "what
 costs a line of output, not a long file.
 
 This is the reference: how the tracker works and how to use it. `README.md` explains how a project
-sets it up. In a project, run every command through its tracker folder's launcher,
-`<tracker folder>\track.bat <command>` (`Tracker\track.bat` when the folder is `Tracker/` at the
-project's root, as usual); `track.bat guide` prints this file.
+sets it up. In a project, run every command through its tracker folder's launcher:
+`<tracker folder>/track <command>` from a POSIX shell (Git Bash), `<tracker folder>\track.bat <command>`
+from cmd or PowerShell (`Tracker/track`, `Tracker\track.bat` when the folder is `Tracker/` at the
+project's root, as usual); `track guide` prints this file.
 
 ## Rules of use
 
@@ -21,8 +22,10 @@ project's root, as usual); `track.bat guide` prints this file.
   line.
 - **Pass the version you read** (`--if-version N`) on writes that rewrite a body, so an edit made
   meanwhile in the GUI is never overwritten unseen.
-- **Multi-line text goes through stdin** (`-`), not temporary files, and never inline: cmd, which runs
-  the launchers, keeps only the first line of an argument.
+- **Multi-line text goes inline only through `track`**, the POSIX launcher, which hands every argument
+  over as typed; otherwise through stdin (`-`), not temporary files. Never inline through `track.bat`:
+  cmd, which runs it, keeps only the first line of an argument, and a `replace` whose first line still
+  matches succeeds on that line alone.
 - **Search and follow references with the CLI**: `track list --search "words"` finds items by
   text; `track refs ID` shows what an item mentions and what mentions it;
   `track list --type feature --mentions 7` is "which features implement spec #7".
@@ -299,10 +302,12 @@ a folder, nothing runs. The folder's launchers always pass `--dir` with their ow
 | `tracker.sections.json` | each type's sections | yes |
 | `tracker.json` | the project's configuration: `{"language": "en"}` or `"es"`, the language of its content | yes |
 | `known-issues.md` | the project's log of problems with the tracker itself (never logged in the tracker) | yes |
-| `track.bat` | the CLI on this folder: `track.bat <command>` | yes |
+| `track` | the CLI on this folder from a POSIX shell (Git Bash): `track <command>`, every argument as typed | yes |
+| `track.bat` | the CLI on this folder from cmd or PowerShell: `track.bat <command>` | yes |
 | `tracker_gui.bat` | the GUI on this folder | yes |
 | `track.init.bat` | sets the tracker up on a machine: `track.init.bat [PATH_TO_THE_TRACKER]` | yes |
 | `find-tracker.bat` | finds the tracker repository for the other launchers | yes |
+| `.gitattributes` | keeps `track`'s line breaks LF and the `.bat` ones CRLF | yes |
 | `.gitignore` | ignores `tool-path.txt` and the temporary files | yes |
 | `tool-path.txt` | where the tracker repository is on this machine | no (local) |
 

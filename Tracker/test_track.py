@@ -40,6 +40,7 @@ Index:
 - show --expand: each reference followed by its title in «» (or deleted/missing), in body and notes; JSON keeps the raw texts
 - tracker folder: --dir or TRACKER_DIR, --dir first; none, or not a folder, refused
 - init: a project's tracker folder with its files, in its language; never over an existing one
+- POSIX launcher: a tracker folder's `track` hands arguments over as typed (multi-line, non-ASCII, a leading /)
 - guide: prints the reference, with or without a tracker folder
 - writes that change nothing: an unchanged body refused (naming cmd for inline text), an unchanged field written as nothing
 - every write says what it wrote: #ID vN, note N on #ID, #ID rank N; nothing when nothing is written
@@ -51,6 +52,7 @@ Index:
 """
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -999,13 +1001,14 @@ class TrackTest(unittest.TestCase):
         code, lines, err = self.run_track("init", "--language", "es", folder=target)
         self.assertEqual((code, lines), (0, [f"created {target}"]), err)
         self.assertEqual(sorted(os.listdir(target)), [
-            ".gitignore", "find-tracker.bat", "known-issues.md", "tool-path.txt", "track.bat", "track.init.bat",
-            "tracker.db", "tracker.dump.sql", "tracker.json", "tracker.sections.json", "tracker_gui.bat"])
+            ".gitattributes", ".gitignore", "find-tracker.bat", "known-issues.md", "tool-path.txt", "track", "track.bat",
+            "track.init.bat", "tracker.db", "tracker.dump.sql", "tracker.json", "tracker.sections.json", "tracker_gui.bat"])
         with open(os.path.join(target, "tool-path.txt"), encoding="utf-8") as f:
             self.assertEqual(os.path.normcase(f.read().strip()), os.path.normcase(tool))
         with open(os.path.join(target, "tracker.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f), {"language": "es"})
-        for name in (".gitignore", "track.bat", "track.init.bat", "tracker_gui.bat", "find-tracker.bat", "known-issues.md"):
+        for name in (".gitattributes", ".gitignore", "track", "track.bat", "track.init.bat", "tracker_gui.bat",
+                     "find-tracker.bat", "known-issues.md"):
             with open(os.path.join(tool, "Templates", name), "rb") as template, open(os.path.join(target, name), "rb") as copy:
                 self.assertEqual(copy.read(), template.read(), name)  # copied as it is
         # The folder works at once, with the starting sections of its language.
@@ -1027,6 +1030,29 @@ class TrackTest(unittest.TestCase):
             self.assertEqual(json.load(f), {"language": "es"})
         self.assertNotEqual(self.run_track("init", "--language", "fr", folder=os.path.join(self.dir.name, "x"))[0], 0)
         self.assertIn("no tracker folder", self.run_track("init", "--language", "en", folder=None)[2])
+
+    # --- POSIX launcher ---
+    # A tracker folder's `track`, for Git Bash and other POSIX shells, hands every argument to the CLI
+    # as typed: a multi-line text given inline, which track.bat (cmd) cuts at its first line break,
+    # arrives whole, non-ASCII characters and a leading / included. Needs sh and conda on the PATH.
+    @unittest.skipUnless(shutil.which("sh") and shutil.which("conda"), "needs sh and conda")
+    def test_posix_launcher(self):
+        target = os.path.join(self.dir.name, "Tracker")
+        self.assertEqual(self.run_track("init", "--language", "en", folder=target)[0], 0)
+        env = {key: value for key, value in os.environ.items() if key not in ("TRACKER_DIR", "TRACKER_HOME")}
+        launch = lambda *args, stdin=None: subprocess.run(
+            ["sh", os.path.join(target, "track"), *args], env=env, capture_output=True,
+            input=None if stdin is None else stdin.encode("utf-8"))
+        added = launch("add", "feature", "Línea − ×")
+        self.assertEqual((added.returncode, added.stdout.decode("utf-8").strip()), (0, "#1"), added.stderr.decode("utf-8"))
+        text = "first line\nsecond − line\n/starts with a slash"
+        self.assertEqual(launch("note", "1", text).returncode, 0)
+        self.assertEqual(launch("note", "1", "--file", "-", stdin="from stdin ×").returncode, 0)
+        shown = json.loads(launch("--json", "show", "1").stdout.decode("utf-8"))
+        self.assertEqual(shown["title"], "Línea − ×")
+        self.assertEqual([note["text"] for note in shown["notes"]], [text, "from stdin ×"])
+        listed = json.loads("\n".join(self.run_track("--json", "list", folder=target)[1]))
+        self.assertEqual([row["title"] for row in listed], ["Línea − ×"])  # the same folder as --dir reaches
 
     # --- guide ---
     # `guide` prints the reference (tracker.md, at the root of the tracker repository) as it is, so

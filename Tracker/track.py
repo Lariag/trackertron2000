@@ -40,9 +40,10 @@ TOOL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATES = os.path.join(TOOL_ROOT, "Templates")
 # The languages a tracker folder can be made in: its starting sections are Templates/sections.<language>.json.
 LANGUAGES = ("en", "es")
-# The files `init` copies into a tracker folder as they are: the launchers, the .gitignore and the
-# project's log of the tracker's problems.
-TEMPLATE_FILES = (".gitignore", "find-tracker.bat", "track.bat", "track.init.bat", "tracker_gui.bat", "known-issues.md")
+# The files `init` copies into a tracker folder as they are: the launchers (`track` for POSIX shells,
+# the .bat ones for cmd), the .gitattributes and .gitignore, and the project's log of the tracker's problems.
+TEMPLATE_FILES = (".gitattributes", ".gitignore", "find-tracker.bat", "track", "track.bat", "track.init.bat",
+                  "tracker_gui.bat", "known-issues.md")
 # The project's configuration (its language), and the local file that says where the tracker
 # repository is on this machine (read by find-tracker.bat).
 CONFIG_NAME = "tracker.json"
@@ -1807,7 +1808,7 @@ def cmd_init(folder, args):
         raise TrackError(f"already a tracker folder: {folder} has {', '.join(existing)}")
     os.makedirs(folder, exist_ok=True)
     for name in TEMPLATE_FILES:
-        shutil.copyfile(os.path.join(TEMPLATES, name), os.path.join(folder, name))
+        shutil.copy(os.path.join(TEMPLATES, name), os.path.join(folder, name))  # keeps the launcher executable
     shutil.copyfile(os.path.join(TEMPLATES, f"sections.{args.language}.json"), sections_path(db))
     with open(os.path.join(folder, CONFIG_NAME), "w", encoding="utf-8", newline="\n") as f:
         json.dump({"language": args.language}, f, ensure_ascii=False)

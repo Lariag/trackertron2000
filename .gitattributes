@@ -1,2 +1,4 @@
 # Batch files need CRLF: cmd misreads labels and goto in files with LF line breaks.
 *.bat text eol=crlf
+# Shell scripts need LF: bash reads a CR as part of each command.
+*.sh text eol=lf

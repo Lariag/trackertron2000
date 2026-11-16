@@ -1,0 +1,23 @@
+#!/bin/sh
+# This project's tracker for POSIX shells (Git Bash): the CLI of the tracker repository, on this
+# folder. Run as Tracker/track <command>. Unlike track.bat, it hands every argument over as typed:
+# cmd.exe, which runs track.bat, cuts an argument at its first line break, so multi-line texts given
+# inline are safe only here. Finds the tracker like find-tracker.bat: TRACKER_HOME, else tool-path.txt.
+here=$(cd "$(dirname "$0")" && pwd)
+home=${TRACKER_HOME:-$(tr -d '\r' < "$here/tool-path.txt" 2>/dev/null)}
+# Git Bash: paths in POSIX form for the shell, in Windows form for python.
+if command -v cygpath >/dev/null 2>&1; then
+    [ -n "$home" ] && home=$(cygpath -u "$home")
+    native() { cygpath -w "$1"; }
+else
+    native() { printf '%s\n' "$1"; }
+fi
+if [ -z "$home" ] || [ ! -f "$home/Tracker/track.py" ]; then
+    echo "track: the tracker is not set up on this machine; run track.init.bat PATH_TO_THE_TRACKER" >&2
+    exit 1
+fi
+. "$home/Tracker/env.sh"
+python=$(tracker_python) || exit 1
+# Every argument goes to python untouched: Git Bash would rewrite one that looks like a path (a text
+# starting with /), so that is switched off and the two paths are given in Windows form already.
+MSYS2_ARG_CONV_EXCL='*' exec "$python" "$(native "$home/Tracker/track.py")" --dir "$(native "$here")" "$@"

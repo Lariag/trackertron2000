@@ -70,6 +70,12 @@ Follow the steps above, then, before writing anything:
 - **Check it.** `track.bat sections --check` and `track.bat refs --check` should print nothing. A database made by an older version is brought up to date the first time a command opens it.
 - **Remove the old copy.** Delete the old copy of the tracker's code, and update the instructions and ignore patterns that pointed to it.
 
+### Template files added later
+
+`init` never touches an existing tracker folder, so a file this repository's `Templates/` gains later
+(the POSIX launcher `track` and the `.gitattributes`, for instance) is copied into the folder by hand,
+as it is, and committed with it.
+
 ### On another machine, or a fresh clone
 
 The tracker folder is in the project's git, but `tool-path.txt` is not. Clone this repository
