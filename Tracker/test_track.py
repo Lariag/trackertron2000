@@ -55,6 +55,9 @@ Index:
 - show, list --parent, close and delete with children: the parent and children shown, the children listed, warnings
 - old database: one made before parents gets the column on open, its items without a parent
 - export with parents: a child's file inside a folder named like its parent's file, with the children's Next steps; Postponed.md
+- unreadable text files: a missing file or a folder given for a text is refused by name, no traceback, nothing written
+- ranked specs: draft and open specs ranked (a draft feature not); in next as the header of their children, shown with none; exported
+- list --sort mentions: by how many other live items the body mentions (itself, repeats, deleted and missing ones not counted); with the filters; JSON count
 """
 import json
 import os
@@ -602,6 +605,58 @@ class TrackTest(unittest.TestCase):
         self.add("feature", "New")
         self.ok("set", "2", "parent=1")
         self.assertIsNone(json.loads("\n".join(self.ok("--json", "show", "1")))["parent"])
+
+    def test_unreadable_text_file(self):
+        self.add("feature", "A")
+        missing = os.path.join(self.dir.name, "missing.txt")
+        for args in (("replace", "1", "x", "--new-file", missing), ("set", "1", f"body=@{missing}"),
+                     ("note", "1", "--file", missing)):
+            err = self.fails(*args)
+            self.assertIn(f"no such file: {missing}", err)
+            self.assertNotIn("Traceback", err)
+        err = self.fails("replace", "1", "x", "--new-file", self.dir.name)
+        self.assertIn(f"cannot read {self.dir.name}", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(json.loads("\n".join(self.ok("--json", "show", "1")))["version"], 1)  # nothing written
+
+    def test_ranked_specs(self):
+        self.add("spec", "Draft spec", "--status", "draft", "--rank", "1")
+        self.add("spec", "Open spec")
+        self.add("feature", "Draft feature", "--status", "draft")
+        self.add("feature", "Part", "--parent", "2", "--rank", "1")
+        self.ok("rank", "2", "2")
+        self.assertIn("only open/doing", self.fails("rank", "3", "1"))
+        self.assertEqual(self.ok("next"), [" 1. #1    spec     draft                Draft spec",
+                                           " 2. #2    spec     open                 Open spec",
+                                           "     1. #4    feature  open                 Part"])
+        self.ok("close", "4")
+        self.assertEqual([line.split()[-1] for line in self.ok("next")], ["spec", "spec"])  # still shown, nothing under
+        target = os.path.join(self.dir.name, "out")
+        os.mkdir(target)
+        folder = self.ok("export", target)[0]
+        steps = open(os.path.join(folder, "Next steps.md"), encoding="utf-8").read()
+        self.assertLess(steps.index("Draft spec"), steps.index("Open spec"))
+        self.assertLess(steps.index("Open spec"), steps.index("## Backlog"))
+        self.assertNotIn("Draft feature", steps)
+
+    def test_list_sort_mentions(self):
+        self.add("feature", "A")
+        self.add("feature", "B")
+        self.add("feature", "C")
+        self.add("feature", "Gone")
+        self.ok("delete", "4")
+        self.add("feature", "Main", "--body", self.make_body("feature", {"Qué hay que hacer": "#1, #2, #1 again, #3"}))
+        self.add("bug", "Some", "--body", self.make_body("bug", {"Qué se ve": "#1, #4 (deleted), #99 (missing), #6 itself"}))
+        self.assertEqual(self.ok("list", "--sort", "mentions"), ["  3 #5    feature  open                 Main",
+                                                                 "  1 #6    bug      open                 Some",
+                                                                 "  0 #1    feature  open                 A",
+                                                                 "  0 #2    feature  open                 B",
+                                                                 "  0 #3    feature  open                 C"])
+        self.assertEqual([line.split()[1] for line in self.ok("list", "--type", "bug", "--sort", "mentions")], ["#6"])
+        rows = json.loads("\n".join(self.ok("--json", "list", "--sort", "mentions")))
+        self.assertEqual([(row["item_id"], row["mentions_count"]) for row in rows][:2], [(5, 3), (6, 1)])
+        self.assertNotIn("mentions_count", json.loads("\n".join(self.ok("--json", "list")))[0])
+        self.assertEqual(self.ok("list")[0][:3], "#1 ")  # by id unless asked
 
     def test_export_with_parents(self):
         self.add("feature", "Big: one", "--rank", "1")

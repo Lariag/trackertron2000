@@ -26,6 +26,9 @@ TYPES = ("spec", "feature", "bug", "debt", "problem")
 STATUSES = ("draft", "open", "doing", "postponed", "done", "dropped")
 CLOSED = ("done", "dropped")
 RANKABLE = ("open", "doing")
+# The items that can hold a rank, as SQL over `latest`: open/doing ones, and a draft spec (ranked, a spec
+# to finish; open, a system whose children are to work on).
+RANKABLE_SQL = "(status IN ('open', 'doing') OR (type = 'spec' AND status = 'draft'))"
 # The statuses a spec cannot have: a spec is an idea (draft) or validated (open), never put off.
 NOT_FOR_SPECS = ("postponed",)
 FIELDS = ("title", "type", "status", "subject", "rank", "parent", "body")
@@ -430,13 +433,18 @@ def emit_json(args, data):
     return True
 
 
-# Give the ranked open/doing items consecutive ranks 1..k in their current order, one list per
+# Whether an item can hold a rank: the same rule as RANKABLE_SQL.
+def rankable(row):
+    return row["status"] in RANKABLE or (row["type"] == "spec" and row["status"] == "draft")
+
+
+# Give the ranked open/doing items (and draft specs) consecutive ranks 1..k in their current order, one list per
 # parent (the top level is the list of the items without one), dropping the rank of anything that
 # can no longer hold one (closed, postponed, deleted).
 def renumber(conn):
     conn.execute(
         "DELETE FROM ranks WHERE item_id NOT IN "
-        "(SELECT item_id FROM latest WHERE deleted = 0 AND status IN (?, ?))", RANKABLE)
+        "(SELECT item_id FROM latest WHERE deleted = 0 AND " + RANKABLE_SQL + ")")
     rows = conn.execute("SELECT r.item_id, l.parent FROM ranks r JOIN latest l ON l.item_id = r.item_id "
                         "ORDER BY r.rank, r.item_id").fetchall()
     positions = Counter()
@@ -460,8 +468,8 @@ def set_rank(conn, item_id, position):
     renumber(conn)
     if position == 0:
         return
-    if row["status"] not in RANKABLE:
-        raise TrackError(f"#{item_id} is {row['status']}; only open/doing items can be ranked")
+    if not rankable(row):
+        raise TrackError(f"#{item_id} is {row['status']}; only open/doing items and draft specs can be ranked")
     # Shift everything of the same list at or after the target position, then drop it in.
     conn.execute("UPDATE ranks SET rank = rank + 1 WHERE rank >= ? AND item_id IN "
                  "(SELECT item_id FROM latest WHERE parent IS ?)", (position, row["parent"]))
@@ -558,7 +566,7 @@ def reads_stdin(text, path):
 # multi-line text needs no temporary file. Line breaks normalized; text from a file or stdin also
 # loses a leading byte-order mark (Windows PowerShell 5.1 puts one in front of what it pipes) and its
 # trailing line breaks. Empty stdin is refused: it means the pipe failed, and storing it would
-# silently empty the text.
+# silently empty the text. A file that cannot be read (missing, a folder, not UTF-8) is refused by name.
 def read_text(text, path):
     if reads_stdin(text, path):
         text = sys.stdin.read()
@@ -566,8 +574,13 @@ def read_text(text, path):
             raise TrackError("empty stdin: nothing was written")
         path = STDIN
     elif path:
-        with open(path, encoding="utf-8", newline="") as f:
-            text = f.read()
+        try:
+            with open(path, encoding="utf-8", newline="") as f:
+                text = f.read()
+        except FileNotFoundError:
+            raise TrackError(f"no such file: {path} (nothing was written)")
+        except (OSError, UnicodeDecodeError) as error:
+            raise TrackError(f"cannot read {path}: {error} (nothing was written)")
     if not path:
         return normalize_newlines(text or "")
     return normalize_newlines(text.removeprefix("﻿")).rstrip("\n")
@@ -802,11 +815,11 @@ def print_rows(args, rows, prefix=lambda row: ""):
 # --- commands ---------------------------------------------------------------------------------
 
 # The next order of one list (the children of `parent`, None for the top level): doing first, then
-# the ranked open items by rank.
+# the ranked items (open, or a draft spec) by rank.
 def next_list(conn, parent):
     return conn.execute(
         "SELECT * FROM latest WHERE deleted = 0 AND parent IS ? AND "
-        "(status = 'doing' OR (status = 'open' AND rank IS NOT NULL)) "
+        "(status = 'doing' OR (rank IS NOT NULL AND " + RANKABLE_SQL + ")) "
         "ORDER BY status = 'doing' DESC, rank IS NULL, rank, item_id", (parent,)).fetchall()
 
 
@@ -859,10 +872,18 @@ def cmd_list(conn, args):
         rows = [row for row in rows if matches_search(row, notes.get(row["item_id"], ""), args.search)]
     if args.mentions is not None:
         rows = [row for row in rows if args.mentions in mentioned_ids(row["body"])]
+    prefix = lambda row: ""
+    if args.sort == "mentions":
+        # How many other live items each body mentions, most first: the items that gather others.
+        live = {row["item_id"] for row in conn.execute("SELECT item_id FROM latest WHERE deleted = 0")}
+        counts = {row["item_id"]: len(set(mentioned_ids(row["body"])) & live - {row["item_id"]}) for row in rows}
+        rows = sorted(rows, key=lambda row: (-counts[row["item_id"]], row["item_id"]))
+        rows = [dict(row, mentions_count=counts[row["item_id"]]) for row in rows]
+        prefix = lambda row: f"{row['mentions_count']:>3} "
     if args.json:
         # The notes' text rides along so a client can read it without one `show` per item.
         rows = [dict(row, notes_text=notes.get(row["item_id"], "")) for row in rows]
-    print_rows(args, rows)
+    print_rows(args, rows, prefix)
     return False
 
 
@@ -1697,9 +1718,10 @@ def next_order(row):
 # backlog; the links are relative to `base`, the folder the file is in ("" for the export's root).
 def next_steps_lines(rows, paths, base=""):
     link = lambda row: paths[row["item_id"]][len(base) + 1:] if base else paths[row["item_id"]]
-    ranked = sorted((r for r in rows if r["status"] in RANKABLE), key=next_order)
-    return ([export_line(r, link(r), r["rank"]) for r in ranked if r["rank"] is not None or r["status"] == "doing"]
-            + [""] + ["## Backlog"] + [export_line(r, link(r)) for r in ranked if r["rank"] is None and r["status"] != "doing"])
+    listed = sorted((r for r in rows if r["status"] == "doing" or (r["rank"] is not None and rankable(r))), key=next_order)
+    backlog = [r for r in rows if r["status"] == "open" and r["rank"] is None]
+    return ([export_line(r, link(r), r["rank"]) for r in listed]
+            + [""] + ["## Backlog"] + [export_line(r, link(r)) for r in backlog])
 
 
 # One item's file: a header with its fields, the body, the notes.
@@ -1799,6 +1821,8 @@ def build_parser():
     p.add_argument("--search", metavar="TEXT", help="every word must appear in title, subject, body or notes")
     p.add_argument("--mentions", type=item_id, metavar="ID", help="only items whose body mentions #ID")
     p.add_argument("--parent", type=item_id, metavar="ID", help="only the children of #ID")
+    p.add_argument("--sort", choices=("id", "mentions"), default="id",
+                   help="mentions: by how many other live items the body mentions, most first, the count before each line")
     p.add_argument("--section", metavar="TITLE", help="each item followed by that section's content")
     p.set_defaults(func=cmd_list)
 
