@@ -8,6 +8,7 @@ body and the notes is a link that opens its item, the parent is a link in view m
 references pane (toggled) lists what the item mentions and what mentions it."""
 import html
 import re
+import threading
 
 from PySide6.QtCore import QSettings, Qt, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut, QTextCursor
@@ -103,6 +104,8 @@ class ItemView(QWidget):
     open_requested = Signal(int)
     # The project's items changed in number: one deleted or restored.
     count_changed = Signal()
+    # The references of an item, loaded on a background thread: (request number, item id, the refs or a CliError).
+    _refs_loaded = Signal(int, int, object)
 
     def __init__(self, tracker):
         super().__init__()
@@ -110,6 +113,7 @@ class ItemView(QWidget):
         self.item = None
         self.editing = False
         self._loading = False
+        self._refs_loaded.connect(self._fill_refs)
         self._build()
         self.show_item(None)
 
@@ -376,14 +380,19 @@ class ItemView(QWidget):
         self.editing = editing
         self._fill()
 
+    # The outline from the item's own `sections` (in what `show` gave); a tracker too old to give them is asked apart.
     def _refresh_outline(self):
         self.outline.clear()
-        try:
-            for section in self.tracker.sections(self.item["item_id"]):
-                self.outline.addItem("    " * (section["level"] - 1) + section["title"])
-                self.outline.item(self.outline.count() - 1).setData(Qt.UserRole, section)
-        except CliError as error:
-            self.error.emit(str(error))
+        sections = self.item.get("sections")
+        if sections is None:
+            try:
+                sections = self.tracker.sections(self.item["item_id"])
+            except CliError as error:
+                self.error.emit(str(error))
+                return
+        for section in sections:
+            self.outline.addItem("    " * (section["level"] - 1) + section["title"])
+            self.outline.item(self.outline.count() - 1).setData(Qt.UserRole, section)
 
     # Show or hide the references pane, remembered between sessions; read only while it shows.
     def _toggle_refs(self, visible):
@@ -391,16 +400,31 @@ class ItemView(QWidget):
         self.refs_box.setVisible(visible)
         self._refresh_refs()
 
-    # The references pane's lines: a heading for each direction, then one line per item (a missing or
-    # deleted one greyed, not openable), each with where it is when that is only in the notes.
+    # The references pane, loaded on a background thread: `refs` scans every item, the slowest call, and the window
+    # would freeze while it runs. The item shows at once; the pane fills when the answer comes. Only the latest
+    # request fills it: an answer for an item already left (or a pane already refreshed) is dropped.
     def _refresh_refs(self):
         self.refs.clear()
+        self._refs_request = getattr(self, "_refs_request", 0) + 1
         if not self.item or not self.refs_toggle.isChecked():
             return
-        try:
-            refs = self.tracker.refs(self.item["item_id"])
-        except CliError as error:
-            self.error.emit(str(error))
+        request, item_id = self._refs_request, self.item["item_id"]
+
+        def load():
+            try:
+                refs = self.tracker.refs(item_id)
+            except CliError as error:
+                refs = error
+            self._refs_loaded.emit(request, item_id, refs)  # handled on the window's thread
+        threading.Thread(target=load, daemon=True).start()
+
+    # The references pane's lines, once loaded: a heading for each direction, then one line per item (a missing or
+    # deleted one greyed, not openable), each with where it is when that is only in the notes.
+    def _fill_refs(self, request, item_id, refs):
+        if request != self._refs_request or not self.item or self.item["item_id"] != item_id:
+            return
+        if isinstance(refs, CliError):
+            self.error.emit(str(refs))
             return
 
         def add(text, item_id=None, enabled=True):

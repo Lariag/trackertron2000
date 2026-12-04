@@ -291,7 +291,7 @@ report** is `item_id`, `title`, `type`, `status`, `subject`, then the list's own
 - **An item row** (`list`, `next`, `show`, and each entry of `refs` and `questions`): `item_id`, `version`,
   `changed`, `type`, `status`, `subject`, `title`, `body`, `closed`, `deleted`, `parent`, `created`, `rank`,
   `created_by` (who made its first version) and `changed_by` (who made this one), names or null when unknown. `list` adds
-  `notes_text` (every note of the item, joined); `list`/`next --section` add `section`; `show` adds `notes` and `children` (item rows, in the next order) (and,
+  `notes_text` (every note of the item, joined); `list`/`next --section` add `section`; `show` adds `notes`, `children` (item rows, in the next order) and `sections` (the body's headings, as `sections` gives them) (and,
   with `--expand`, `expanded_body` and `expanded_parent`, the parent's reference with its title); `next` adds
   `depth` (0 at the top of the list, 1 for a child shown under it...); `questions` adds `note_id` (the question's note number), `asked` (its date)
   and `text`; a `refs` entry adds `in`.

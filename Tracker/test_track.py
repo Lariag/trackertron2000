@@ -415,6 +415,8 @@ class TrackTest(unittest.TestCase):
         self.assertEqual((rows[0]["notes_text"], rows[1]["notes_text"]), ("n1", ""))
         self.assertEqual([r["item_id"] for r in as_json("next")], [1])
         item = as_json("show", "1")
+        # The body's headings ride along, as `sections` gives them.
+        self.assertEqual(item["sections"], as_json("sections", "1"))
         self.assertEqual((item["type"], item["subject"], item["body"], item["version"]), ("bug", "Physics", body, 1))
         self.assertEqual([n["text"] for n in item["notes"]], ["n1"])
         self.assertEqual([v["version"] for v in as_json("history", "1")], [1])

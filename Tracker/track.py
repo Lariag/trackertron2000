@@ -992,7 +992,9 @@ def cmd_show(conn, args):
             row = dict(row, body=expanded_body)
             notes = [dict(note, text=note["expanded_text"]) for note in notes]
     kids = sorted((dict(kid) for kid in children(conn, args.id)), key=next_order)
-    if emit_json(args, dict(row, notes=notes, children=kids)):
+    # The body's headings ride along (as `sections` prints them), so a client shows an item's outline without a second call.
+    sections = [{"level": s["level"], "title": s["title"]} for s in parse_sections(row["body"])[1]]
+    if emit_json(args, dict(row, notes=notes, children=kids, sections=sections)):
         return False
     rank = f"  rank {row['rank']}" if row["rank"] is not None else ""
     closed = f"  closed {row['closed']}" if row["closed"] else ""
