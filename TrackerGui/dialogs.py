@@ -1,4 +1,5 @@
-"""The dialogs: quick add (Enter creates), add section, history (versions with the old bodies), the report."""
+"""The dialogs: quick add (Enter creates), add section, history (versions with the old bodies, and their
+diff), the report."""
 from datetime import datetime
 
 from PySide6.QtCore import QSettings, Qt
@@ -8,6 +9,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QSpinBox, QSplitter, QTextEdit, QVBoxLayout)
 
 from cli import CliError, TYPES
+from diff import render_diff
 
 
 class QuickAddDialog(QDialog):
@@ -99,43 +101,91 @@ class AddSectionDialog(QDialog):
 
 
 class HistoryDialog(QDialog):
-    """Every version of an item on the left, the selected version's fields and body on the right."""
+    """Every version of an item in a list, the selected one shown rendered. With Diff, a second list: the panel then
+    compares the older and the newer of the two versions picked (whichever list each is in), Only changes keeping just
+    the changes and a little text around them, Trim long lines cutting a changed line's long unchanged parts. The three
+    choices are remembered; never made: Diff off, the other two on. The window nearly fills the screen."""
 
     def __init__(self, parent, tracker, item_id):
         super().__init__(parent)
         self.tracker = tracker
         self.item_id = item_id
+        self.settings = QSettings("trackertron2000", "TrackerGui")
+        self.cache = {}
         self.setWindowTitle(f"History of #{item_id}")
-        self.resize(900, 600)
+        # Nearly the whole screen: only a small margin around it.
+        screen = (parent.screen() if parent else self.screen()).availableGeometry()
+        self.setGeometry(screen.adjusted(16, 16, -16, -16))
         layout = QVBoxLayout(self)
+        checks = QHBoxLayout()
+        checks.addStretch()
+        self.diff = QCheckBox("Diff", toolTip="Compare two versions: pick one in each list")
+        self.only = QCheckBox("Only changes", toolTip="Only the changes, with a little unchanged text around each")
+        self.trim = QCheckBox("Trim long lines", toolTip="In a changed line, only 100 characters of unchanged text "
+                                                         "on each side of its changes (with Only changes)")
+        for box, key, default in ((self.diff, "history_diff", False), (self.only, "history_only", True),
+                                  (self.trim, "history_trim", True)):
+            box.setChecked(self.settings.value(key, default, type=bool))
+            box.toggled.connect(lambda on, key=key: (self.settings.setValue(key, on), self._apply_mode(), self._show()))
+            checks.addWidget(box)
+        layout.addLayout(checks)
         split = QSplitter(Qt.Horizontal)
-        self.versions = QListWidget()
-        self.versions.setFont(QFont("Consolas", 10))
-        split.addWidget(self.versions)
+        self.lists = [QListWidget(), QListWidget()]
+        for versions_list in self.lists:
+            versions_list.setFont(QFont("Consolas", 10))
+            split.addWidget(versions_list)
         self.view = QTextEdit(readOnly=True)
         split.addWidget(self.view)
-        split.setSizes([360, 540])
+        split.setSizes([400, 400, 1000])
         layout.addWidget(split)
         try:
             versions = tracker.history(item_id)
             # Who made each version, after its date; `?` when unknown (written before users existed).
             users = [version["changed_by"] or "?" for version in versions]
             width = max((len(user) for user in users), default=0)
-            for version, user in zip(versions, users):
-                flag = "  DELETED" if version["deleted"] else ""
-                self.versions.addItem(f"v{version['version']:<3} {version['changed']}  {user:<{width}}  "
-                                      f"{version['type']:<8} {version['status']:<7} {version['title']}{flag}")
-                self.versions.item(self.versions.count() - 1).setData(Qt.UserRole, version["version"])
+            for versions_list in self.lists:
+                for version, user in zip(versions, users):
+                    flag = "  DELETED" if version["deleted"] else ""
+                    versions_list.addItem(f"v{version['version']:<3} {version['changed']}  {user:<{width}}  "
+                                          f"{version['type']:<8} {version['status']:<7} {version['title']}{flag}")
+                    versions_list.item(versions_list.count() - 1).setData(Qt.UserRole, version["version"])
         except CliError as error:
             self.view.setPlainText(str(error))
-        self.versions.currentItemChanged.connect(self._show_version)
-        self.versions.setCurrentRow(self.versions.count() - 1)
+        self._apply_mode()
+        # The latest version picked; the second list on the one before it, so Diff opens on the latest change.
+        count = self.lists[0].count()
+        self.lists[0].setCurrentRow(count - 1)
+        self.lists[1].setCurrentRow(max(0, count - 2))
+        for versions_list in self.lists:
+            versions_list.currentItemChanged.connect(lambda *_: self._show())
+        self._show()
 
-    def _show_version(self, current, previous):
-        if current is None:
+    # The second list and the diff's checks show with Diff only; Trim long lines is greyed out without Only changes.
+    def _apply_mode(self):
+        diff = self.diff.isChecked()
+        self.lists[1].setVisible(diff)
+        self.only.setVisible(diff)
+        self.trim.setVisible(diff)
+        self.trim.setEnabled(diff and self.only.isChecked())
+
+    # A version of the item, asked once per window.
+    def _version(self, number):
+        if number not in self.cache:
+            self.cache[number] = self.tracker.show(self.item_id, version=number, deleted=True)
+        return self.cache[number]
+
+    # The panel: the picked version rendered, or (with Diff) the comparison of the two picks.
+    def _show(self):
+        picks = [versions_list.currentItem() for versions_list in self.lists]
+        if picks[0] is None:
             return
         try:
-            item = self.tracker.show(self.item_id, version=current.data(Qt.UserRole), deleted=True)
+            if self.diff.isChecked() and picks[1] is not None:
+                a, b = (pick.data(Qt.UserRole) for pick in picks)
+                older, newer = self._version(min(a, b)), self._version(max(a, b))
+                self.view.setHtml(render_diff(older, newer, self.only.isChecked(), self.trim.isChecked()))
+                return
+            item = self._version(picks[0].data(Qt.UserRole))
         except CliError as error:
             self.view.setPlainText(str(error))
             return
