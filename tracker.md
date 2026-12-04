@@ -45,8 +45,9 @@ project's root, as usual); `track guide` prints this file.
 ## Data model
 
 One database, `tracker.db` in the tracker folder. **Nothing is overwritten or physically deleted**:
-an item is a chain of versions, each change appends one, a delete is a version flagged `deleted`,
-notes are append-only. Only the rank order lives outside the versions (a position, not part of the
+an item is a chain of versions, each change appends one, a delete is a version flagged `deleted`;
+a note keeps the text it was written with, and its edits, deletes and restores are appended to
+`note_changes`. Only the rank order lives outside the versions (a position, not part of the
 document).
 
 **items**: `id` (integer, assigned once, never reused; the `#42` everything refers to), `created`.
@@ -80,7 +81,15 @@ nor a rank set to the one it had. No command shows it.
 
 **notes**: `id`, `item_id`, `date` (`YYYY-MM-DD HH:MM`), `text` (markdown), `user_id` (who wrote it; empty:
 unknown). A running log per item: what was tried, what was measured, what was decided. A bug
-investigation is its notes.
+investigation is its notes. The row keeps the text as written; what a note says now is in
+`current_notes` (below).
+
+**note_changes**: `id`, `note_id`, `text`, `deleted`, `date`, `user_id`. Every change of a note after it was
+written, oldest first: an edit (`text`: the note's new text) or a delete or restore (`deleted`: 1 or 0). A note
+is edited when what it says went stale, and deleted when it should not be read at all; a deleted note is kept
+and can be restored. The view **current_notes** gives every note as it stands: the text of its last edit, whether
+it is deleted, and when and by whom it was last edited. Every reading command reads the notes through it and
+leaves the deleted ones out (`show --deleted-notes` lists them too).
 
 **users**: `id`, `name`, `first_use`, `last_item`, `last_note`, `last_rank`. A user is a plain name given by
 each write (`--user`), not an account: there is no list of users to keep, and a name's row is made the first
@@ -91,8 +100,9 @@ touch it.
 
 **questions**: `note_id` - the notes that are questions. **answers**: `question_id`, `note_id` - the
 note that answers each question: a question has one answer, and one note (of the same item, later
-than its questions) can answer several. A question is open until it has an answer. Like notes, they
-are never changed or removed. The decision an answer brings still goes into the item's body or its
+than its questions) can answer several. A question is open until it has an answer that is not deleted: a
+deleted question is not open, a deleted answer leaves its questions open, and answering one of them again
+replaces the deleted answer. They are never removed. The decision an answer brings still goes into the item's body or its
 spec by hand: the notes keep how it was decided, the body what is decided.
 
 Rules the schema encodes:
@@ -136,7 +146,7 @@ Every `ID` argument (and `--mentions ID`) takes the id bare or with its `#` (`42
 | `track list [--type T] [--status S] [--subject X] [--all] [--deleted] [--search TEXT] [--mentions ID] [--parent ID] [--sort id\|mentions]` | one line per matching item. Without `--status`, closed items are excluded unless `--all`; `--deleted` lists the deleted items instead. `--search`: every word of `TEXT` must appear, in any order and ignoring case, in the title, subject, body or notes (the same rule the GUI uses, by asking the CLI). `--mentions ID`: only items whose body mentions `#ID`. `--parent ID`: only the children of `#ID`. `--sort mentions`: ordered by how many other live items the body mentions, most first, with that count before each line (and as `mentions_count` in JSON): the items that gather others, the likely parents. `--section TITLE`: each line followed by that section's content (see below) |
 | `track refs ID [--type T]` | both directions of an item's references: the items its body and notes mention (a missing or deleted id is listed as such) and the items whose body or notes mention it; a reference only in notes says `(in notes)`. `--type` keeps only references of that type |
 | `track refs --check` | every wrong reference in the bodies of the live items, by item: `Specs: #12 is deleted`. Notes are never checked |
-| `track show ID [--version N] [--deleted] [--expand]` | the header, the body (raw markdown) and the notes, oldest first; a question is marked `[question N, open]` or `[question N, answered in M]`, an answer `[answer M to N, N2]`. `--version N` shows an older version, `--deleted` allows a deleted item. `--expand` follows each reference of the body and the notes with what it names: `#12 «Title»`, `#12 (deleted)` or `#12 (missing)` |
+| `track show ID [--version N] [--deleted] [--deleted-notes] [--expand]` | the header, the body (raw markdown) and the notes, oldest first, each with its number: `[note N]`, a question `[question N, open]` or `[question N, answered in M]`, an answer `[answer M to N, N2]`; an edited note says `(edited DATE by USER)`. `--deleted-notes` lists the deleted notes too, marked `DELETED`. `--version N` shows an older version, `--deleted` allows a deleted item. `--expand` follows each reference of the body and the notes with what it names: `#12 «Title»`, `#12 (deleted)` or `#12 (missing)` |
 | `track history ID` | one line per version: `vN date user type status subject title [DELETED] [parent #P]` (`?` for an unknown user) |
 | `track add TYPE "title" [--subject X] [--status draft\|open] [--body TEXT \| --body-file PATH] [--rank N] [--parent ID]` | new item; default status `open`, unranked (`--rank`: its position in its parent's list, or the top level's). Without a body, the body is the type's sections, empty; a body given must follow them. Prints the new id |
 | `track sections ID` | the body's markdown headings, one per line |
@@ -147,6 +157,8 @@ Every `ID` argument (and `--mentions ID`) takes the id bare or with its `#` (`42
 | `track add-section ID TITLE [--body TEXT \| --body-file PATH] [--level N] [--after TITLE]` | insert a subsection: at the end of the body (default), or at the end of a section's content, after its own subsections. The `#`s in `TITLE` set the level, else `--level` (default 3). Only subsections (`###` or deeper): fails for a `##` or `#`, if the title exists or if `--after`'s does not |
 | `track replace ID OLD [NEW] [--old-file PATH] [--new-file PATH] [--section TITLE] [--if-version N]` | replace `OLD` with `NEW` (empty `NEW` deletes it) in the body. `OLD` must appear exactly once (in that section with `--section`): zero or several matches fail and change nothing, saying how many were found; add context until it is unique. Prints `#ID vN` |
 | `track note ID "text"` (or `--file PATH`) | append a dated note |
+| `track edit-note N "text"` (or `--file PATH`) | replace what note `N` says (a stale fact, a mistake); the text it had stays in its history. Fails for a deleted note or a deleted item's; the same text writes nothing |
+| `track delete-note N` / `track restore-note N` | hide note `N` from every reading command (logical: it is kept), or bring a deleted one back. A deleted question is not open; a deleted answer leaves its questions open |
 | `track ask ID "text"` (or `--file PATH`, or `--note N`) | append a question note (with the recommended proposal in its text); prints `note N`. `--note N` marks the item's existing note `N` as a question instead (how notes written before `ask` existed become questions) |
 | `track answer N[,N2...] "text"` (or `--file PATH`, or `--note M`) | append, to the questions' item, the note that answers question notes `N` (one or several, all of one item), which closes them; prints `note M`. `--note M` marks the existing note `M` as the answer instead: it must be of the same item, later than every question, and not a question. Fails if a note is not a question or is already answered |
 | `track questions` | every unanswered question of the live items, oldest first: `note N` and the item's line, then the question's text indented |
@@ -233,8 +245,8 @@ Bodies and notes are read differently:
 - `refs ID` reads both, and says where a reference is.
 - `list --mentions ID` reads the bodies only: it answers "which features implement spec #7", and a
   note that names a spec does not implement it.
-- `refs --check` reads the bodies only: notes are history that is never edited, and a note that
-  names an item deleted afterwards is not wrong.
+- `refs --check` reads the bodies only: notes are history, and a note that names an item deleted
+  afterwards is not wrong.
 
 **Export** writes `Specs/`, `Features/`, `Bugs/`, `Debt/`, `Problems/` with one `NNNN Title.md` per item, plus
 the index files `Next steps.md` (the top level), `Drafts.md`, `Postponed.md`, `Potential problems.md`, `Debt.md`
@@ -300,8 +312,9 @@ report** is `item_id`, `title`, `type`, `status`, `subject`, then the list's own
   `parent`, and `changed_by`; `show --version` adds `created`, a null `rank` and `created_by`.
 - **A note** (each entry of `show`'s `notes`): `id` is **the note's own number** (what `note`, `ask` and
   `answer` print, and what `answer`/`ask --note` take), never an item; `item_id` is its item's. It also carries
-  `date`, `user` (who wrote it, or null), `text`, `question`, `answered_by` and `answers` (the list of questions
-  it answers; and, with `--expand`, `expanded_text`).
+  `date`, `user` (who wrote it, or null), `text` (as it stands), `question`, `answered_by`, `answers` (the list of
+  questions it answers), `edited` and `edited_by` (its last edit, null when never), `deleted` (0, or 1 with
+  `--deleted-notes`); and, with `--expand`, `expanded_text`.
 - `users` gives `{"name", "first_use", "last_item", "last_note", "last_rank"}`. No row carries a user's row id:
   users are named.
 - No row carries the database's internal row ids: the versions table's own `id` is left out on purpose (it once
@@ -313,7 +326,7 @@ report** is `item_id`, `title`, `type`, `status`, `subject`, then the list's own
 
 **Every write says what it wrote**, one line each: `#ID vN` for a new version (`set`,
 `section --set`, `add-section`, `replace`, `close`, `drop`, `delete`, `restore`), `note N on #ID` for a
-note (`note`, and the final note of `close`/`drop`), `#ID rank N` or `#ID backlog` for a rank (`rank`,
+note (`note`, `edit-note`, `delete-note`, `restore-note`, and the final note of `close`/`drop`), `#ID rank N` or `#ID backlog` for a rank (`rank`,
 `set rank=`). `add` prints the new id, and `ask`/`answer` the note number (`note N`). A write that writes
 nothing prints nothing on stdout (its warning is on stderr).
 

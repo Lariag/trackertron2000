@@ -36,6 +36,7 @@ Index:
 - one section across items: next/list --section
 - questions and answers: ask, answer, questions; show marks them; close warns; kept by the dump
 - questions from existing notes: ask/answer --note mark a note already written; one answer for several questions
+- notes: edit, delete, restore: edit-note, delete-note, restore-note; logged, the note as written kept; show (--deleted-notes), search, references and questions see a note as it stands; kept by the dump
 - sections file: the sections come from the file next to the database; read only when needed; missing or broken file refused
 - show --expand: each reference followed by its title in «» (or deleted/missing), in body and notes; JSON keeps the raw texts
 - tracker folder: --dir or TRACKER_DIR, --dir first; none, or not a folder, refused
@@ -1121,6 +1122,72 @@ class TrackTest(unittest.TestCase):
         self.assertEqual(self.ok("answer", "5", "Tres."), ["note 6"])  # a new answer note, as before
         self.assertEqual(self.ok("questions"), [])
 
+    # --- notes: edit, delete, restore ---
+    # A note's text can be replaced and the note hidden and brought back; every change is logged, the note as written
+    # is kept, and the readers (show, search, references, questions) see the note as it stands.
+    def test_note_edit_delete_restore(self):
+        self.add("feature", "A")
+        self.add("feature", "B")
+        notes = lambda *flags: json.loads("\n".join(self.ok("--json", "show", "1", *flags)))["notes"]
+        self.ok("note", "1", "Old fact, see #2.")  # note 1
+        self.assertTrue(self.ok("show", "1")[-1].endswith(" [note 1]: Old fact, see #2."))
+        self.assertIsNone(notes()[0]["edited"])
+        # Edit: the new text everywhere, the editor and the date of the edit shown.
+        self.assertEqual(self.ok("edit-note", "1", "New fact."), ["note 1 on #1"])
+        note = notes()[0]
+        self.assertEqual((note["text"], note["edited_by"], note["deleted"]), ("New fact.", "Tester", 0))
+        self.assertRegex(self.ok("show", "1")[-1], r" \[note 1\] \(edited \S+ \S+ by Tester\): New fact\.$")
+        self.assertEqual(self.ok("list", "--search", "new fact")[0].split()[0], "#1")
+        self.assertEqual(self.ok("list", "--search", "old fact"), [])
+        self.assertEqual(json.loads("\n".join(self.ok("--json", "refs", "2")))["mentioned_by"], [])
+        code, _, err = self.run_track("edit-note", "1", "New fact.")
+        self.assertEqual(code, 0)
+        self.assertIn("note 1 already says that: nothing written", err)
+        self.assertIn("empty note", self.fails("edit-note", "1", ""))
+        self.assertIn("no note 9", self.fails("edit-note", "9", "x"))
+        self.assertEqual(self.ok("edit-note", "1", "--file", "-", stdin="From stdin."), ["note 1 on #1"])
+        # Delete: hidden from show (but with --deleted-notes), the search and the references; not editable.
+        self.ok("note", "1", "Keeps #2 in.")  # note 2
+        self.assertEqual(self.ok("delete-note", "2"), ["note 2 on #1"])
+        self.assertEqual([n["id"] for n in notes()], [1])
+        self.assertEqual([(n["id"], n["deleted"]) for n in notes("--deleted-notes")], [(1, 0), (2, 1)])
+        self.assertTrue(self.ok("show", "1", "--deleted-notes")[-1].endswith(" [note 2] DELETED: Keeps #2 in."))
+        self.assertEqual(self.ok("list", "--search", "keeps"), [])
+        self.assertEqual(json.loads("\n".join(self.ok("--json", "refs", "2")))["mentioned_by"], [])
+        self.assertIn("note 2 is deleted", self.fails("edit-note", "2", "x"))
+        self.assertIn("note 2 is deleted", self.fails("delete-note", "2"))
+        self.assertIn("note 1 is not deleted", self.fails("restore-note", "1"))
+        # Restore: back as it was.
+        self.assertEqual(self.ok("restore-note", "2"), ["note 2 on #1"])
+        self.assertEqual([n["id"] for n in notes()], [1, 2])
+        self.assertEqual(self.ok("list", "--search", "keeps")[0].split()[0], "#1")
+        # A deleted question is no longer open; a deleted answer leaves its question open, and a new answer takes its
+        # place; restoring the old one then leaves it a plain note.
+        self.ok("ask", "1", "Which one?")  # note 3
+        self.ok("delete-note", "3")
+        self.assertEqual(self.ok("questions"), [])
+        self.assertIn("note 3 is deleted", self.fails("answer", "3", "x"))
+        self.ok("restore-note", "3")
+        self.ok("answer", "3", "This one.")  # note 4
+        self.assertEqual(self.ok("questions"), [])
+        self.ok("delete-note", "4")
+        self.assertEqual([line.split()[1] for line in self.ok("questions") if line.startswith("note")], ["3"])
+        self.assertIn(" [question 3, open]: ", self.ok("show", "1")[-1])
+        self.ok("answer", "3", "That one.")  # note 5
+        self.ok("restore-note", "4")
+        self.assertEqual([(n["id"], n["answered_by"], n["answers"]) for n in notes()[2:]], [(3, 5, []), (4, None, []), (5, None, [3])])
+        # A deleted item's notes cannot change; each change is a note write of its user, logged with the note as written.
+        self.ok("delete", "1")
+        self.assertIn("no item #1", self.fails("edit-note", "1", "x"))
+        conn = sqlite3.connect(self.db)
+        self.assertEqual(conn.execute("SELECT count(*) FROM note_changes").fetchone()[0], 8)
+        self.assertEqual(conn.execute("SELECT text FROM notes WHERE id = 1").fetchone()[0], "Old fact, see #2.")
+        conn.close()
+        # Edits and deletes survive a rebuild from the dump.
+        os.remove(self.db)
+        self.ok("restore", "1")
+        self.assertEqual([(n["id"], n["text"]) for n in notes()[:2]], [(1, "From stdin."), (2, "Keeps #2 in.")])
+
     # --- show --expand ---
     def test_show_expand(self):
         self.add("spec", "Parcela")
@@ -1592,7 +1659,7 @@ class TrackTest(unittest.TestCase):
         today = datetime.now().strftime("%Y-%m-%d")
         lines = self.ok("show", "1")
         self.assertRegex(lines[1], rf"^created {today} by Lara  v2 {today} \d\d:\d\d by Tester$")
-        self.assertRegex(lines[-2], r"^- \S+ \S+ by Lara: a note$")
+        self.assertRegex(lines[-2], r"^- \S+ \S+ by Lara \[note 1\]: a note$")
         self.assertRegex(lines[-1], r"^- \S+ \S+ by Claude Opus 5.5 \[question 2, open\]: why\?$")
         history = self.ok("history", "1")
         self.assertRegex(history[0], r"^v1   \S+ \S+  Lara    feature ")

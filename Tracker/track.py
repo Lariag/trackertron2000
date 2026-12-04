@@ -5,7 +5,8 @@ lives in its tracker folder (--dir or TRACKER_DIR); this code never writes outsi
 is the reference; this file is the only thing that touches the database.
 
 Nothing is ever overwritten or physically deleted: every change to an item inserts a new row in
-`versions` (the latest is the item), a delete is a version flagged `deleted`, notes are append-only.
+`versions` (the latest is the item), a delete is a version flagged `deleted`; a note's edits and its
+delete or restore are rows of `note_changes` (the note as it stands is `current_notes`).
 Only the rank order lives outside the versions (it is a position, not part of the document). An item
 may have a parent (one item, any type): its rank is then a position among its parent's children."""
 import argparse
@@ -89,6 +90,17 @@ CREATE TABLE IF NOT EXISTS notes (
     text TEXT NOT NULL,
     user_id INTEGER REFERENCES users(id)
 );
+-- Every change of a note after it was written, oldest first: an edit (`text`, the note's new text) or
+-- a delete or restore (`deleted`, 1 or 0). The note row keeps the text it was written with.
+CREATE TABLE IF NOT EXISTS note_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_id INTEGER NOT NULL REFERENCES notes(id),
+    text TEXT,
+    deleted INTEGER,
+    date TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS note_changes_note ON note_changes (note_id);
 -- The users who wrote, a row made on a name's first write: a user is only a name (no password), and
 -- this table only keeps it out of every row. The dates are each kind's last change (an item's version,
 -- a note, a rank). A user_id left empty elsewhere is unknown: written before users existed.
@@ -144,6 +156,23 @@ LATEST_VIEW = (
     f"    {USERS_JOIN}\n"
     "    WHERE v.version = (SELECT MAX(version) FROM versions WHERE item_id = v.item_id)")
 
+# Every note as it stands: its text after its last edit, whether it is deleted (its last delete or restore), and
+# when and by whom it was last edited (null: never). Readers use this view, never the notes table's own text.
+NOTES_VIEW = (
+    "CREATE VIEW current_notes AS\n"
+    "    SELECT n.id, n.item_id, n.date, n.user_id,\n"
+    "        COALESCE(e.text, n.text) AS text,\n"
+    "        COALESCE((SELECT c.deleted FROM note_changes c WHERE c.note_id = n.id AND c.deleted IS NOT NULL\n"
+    "                  ORDER BY c.id DESC LIMIT 1), 0) AS deleted,\n"
+    "        e.date AS edited, e.user_id AS edited_by_id\n"
+    "    FROM notes n\n"
+    "    LEFT JOIN note_changes e ON e.id = (SELECT MAX(c.id) FROM note_changes c WHERE c.note_id = n.id AND c.text IS NOT NULL)")
+# The views, each made when missing and remade when its definition changed.
+VIEWS = (("latest", LATEST_VIEW), ("current_notes", NOTES_VIEW))
+# The answers that count, as a table to join (question_id, note_id): a deleted answer leaves its questions open.
+LIVE_ANSWERS = ("(SELECT a.question_id, a.note_id FROM answers a JOIN current_notes an ON an.id = a.note_id "
+                "WHERE an.deleted = 0)")
+
 # The columns a database made before them gets when opened: (table, column, its declaration).
 ADDED_COLUMNS = (("versions", "parent", "INTEGER"),
                  ("versions", "user_id", "INTEGER REFERENCES users(id)"),
@@ -171,7 +200,7 @@ def connect(db_path):
             conn.executescript(f.read())
     conn.executescript(SCHEMA)
     ensure_columns(conn)
-    ensure_latest_view(conn)
+    ensure_views(conn)
     return conn
 
 
@@ -185,12 +214,13 @@ def ensure_columns(conn):
             conn.commit()
 
 
-# Create the `latest` view, or replace one of another definition (a database made when it was `v.*`, which put the
+# Create each view, or replace one of another definition (a database made when `latest` was `v.*`, which put the
 # version row's id in every item row); a current one is left alone, so a reading command writes nothing.
-def ensure_latest_view(conn):
-    row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'latest'").fetchone()
-    if row is None or row["sql"] != LATEST_VIEW:
-        conn.executescript(f"DROP VIEW IF EXISTS latest;\n{LATEST_VIEW};")
+def ensure_views(conn):
+    for name, sql in VIEWS:
+        row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = ?", (name,)).fetchone()
+        if row is None or row["sql"] != sql:
+            conn.executescript(f"DROP VIEW IF EXISTS {name};\n{sql};")
 
 
 # How many times the dump is tried before giving up, and the wait between tries: a dump briefly
@@ -392,9 +422,10 @@ def format_line(row, prefix="", width=12, status=7):
             f"{row['subject']:<{width}} {row['title']}")
 
 
-# Every note of every item joined into one text per item: {item_id: text}.
+# Every live note of every item joined into one text per item: {item_id: text}.
 def notes_texts(conn):
-    rows = conn.execute("SELECT item_id, group_concat(text, char(10)) AS notes_text FROM notes GROUP BY item_id").fetchall()
+    rows = conn.execute("SELECT item_id, group_concat(text, char(10)) AS notes_text FROM current_notes "
+                        "WHERE deleted = 0 GROUP BY item_id").fetchall()
     return {row["item_id"]: row["notes_text"] for row in rows}
 
 
@@ -590,14 +621,18 @@ def note_text(args):
     return text
 
 
-# An item's notes, oldest first, as dicts saying whether each is a question (`question`), which
-# note answers it (`answered_by`) and which questions it answers (`answers`, a list).
-def item_notes(conn, item_id):
+# An item's live notes (and its deleted ones, flagged `deleted`, with `include_deleted`), oldest first, as dicts saying
+# whether each is a question (`question`), which note answers it (`answered_by`), which live questions it answers
+# (`answers`, a list), and when and by whom it was last edited (`edited`, `edited_by`: null when never).
+def item_notes(conn, item_id, include_deleted=False):
     rows = conn.execute(
         "SELECT n.id, n.item_id, n.date, n.text, u.name AS user, q.note_id IS NOT NULL AS question, "
-        "a.note_id AS answered_by, (SELECT group_concat(b.question_id) FROM answers b WHERE b.note_id = n.id) AS answers "
-        "FROM notes n LEFT JOIN users u ON u.id = n.user_id LEFT JOIN questions q ON q.note_id = n.id "
-        "LEFT JOIN answers a ON a.question_id = n.id WHERE n.item_id = ? ORDER BY n.id", (item_id,)).fetchall()
+        "a.note_id AS answered_by, (SELECT group_concat(b.question_id) FROM answers b JOIN current_notes bq "
+        "ON bq.id = b.question_id WHERE b.note_id = n.id AND bq.deleted = 0) AS answers, "
+        "n.edited, eu.name AS edited_by, n.deleted "
+        "FROM current_notes n LEFT JOIN users u ON u.id = n.user_id LEFT JOIN users eu ON eu.id = n.edited_by_id "
+        f"LEFT JOIN questions q ON q.note_id = n.id LEFT JOIN {LIVE_ANSWERS} a ON a.question_id = n.id "
+        "WHERE n.item_id = ? AND (? OR n.deleted = 0) ORDER BY n.id", (item_id, include_deleted)).fetchall()
     return [dict(row, answers=sorted(int(i) for i in row["answers"].split(",")) if row["answers"] else [])
             for row in rows]
 
@@ -615,9 +650,9 @@ def note_label(note):
 # The unanswered questions of the live items (of one item, when given), oldest first, each with
 # its item's fields.
 def open_questions(conn, item_id=None):
-    sql = ("SELECT l.*, n.id AS note_id, n.date AS asked, n.text FROM notes n "
+    sql = ("SELECT l.*, n.id AS note_id, n.date AS asked, n.text FROM current_notes n "
            "JOIN questions q ON q.note_id = n.id JOIN latest l ON l.item_id = n.item_id "
-           "WHERE l.deleted = 0 AND n.id NOT IN (SELECT question_id FROM answers)")
+           f"WHERE l.deleted = 0 AND n.deleted = 0 AND n.id NOT IN (SELECT question_id FROM {LIVE_ANSWERS})")
     params = ()
     if item_id is not None:
         sql, params = sql + " AND n.item_id = ?", (item_id,)
@@ -979,7 +1014,7 @@ def cmd_show(conn, args):
         if old is None:
             raise TrackError(f"#{args.id} has no version {args.version}")
         row = old
-    notes = [dict(note) for note in item_notes(conn, args.id)]
+    notes = [dict(note) for note in item_notes(conn, args.id, include_deleted=args.deleted_notes)]
     if args.expand:
         # Text output shows the expanded texts; JSON adds them beside the raw ones, which an editor needs.
         expanded_body = expand_references(conn, row["body"])
@@ -1014,7 +1049,11 @@ def cmd_show(conn, args):
     if notes:
         print()
         for note in notes:
-            print(f"- {note['date']}{by(note['user'])}{note_label(note)}: {note['text']}")
+            edited = f" (edited {note['edited']}{by(note['edited_by'])})" if note["edited"] else ""
+            deleted = " DELETED" if note["deleted"] else ""
+            # Every note's id shows, so it can be edited or deleted: a question's and an answer's in their mark.
+            label = note_label(note) or f" [note {note['id']}]"
+            print(f"- {note['date']}{by(note['user'])}{label}{edited}{deleted}: {note['text']}")
     return False
 
 
@@ -1246,12 +1285,54 @@ def is_question(conn, note_id):
     return conn.execute("SELECT 1 FROM questions WHERE note_id = ?", (note_id,)).fetchone() is not None
 
 
-# An existing note of an item, as `ask --note` and `answer --note` mark it; an error when the note
-# does not exist or belongs to another item.
-def existing_note(conn, note_id, item_id):
-    note = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+# A note as it stands (`current_notes`); an error when there is none, or when it is deleted (with `deleted`, when it
+# is not: what a restore needs).
+def find_note(conn, note_id, deleted=False):
+    note = conn.execute("SELECT * FROM current_notes WHERE id = ?", (note_id,)).fetchone()
     if note is None:
         raise TrackError(f"no note {note_id}")
+    if bool(note["deleted"]) != deleted:
+        raise TrackError(f"note {note_id} is {'not ' if deleted else ''}deleted")
+    return note
+
+
+# Log one change of a note of a live item: its new text, or its delete (1) or restore (0).
+def change_note(conn, note, text=None, deleted=None):
+    get_item(conn, note["item_id"])
+    conn.execute("INSERT INTO note_changes (note_id, text, deleted, date, user_id) VALUES (?, ?, ?, ?, ?)",
+                 (note["id"], text, deleted, now(), writer(conn, "note")))
+    print(f"note {note['id']} on #{note['item_id']}")
+
+
+# A note's new text, its references checked like a new note's; the text it had stays in its history. The same text
+# writes nothing.
+def cmd_edit_note(conn, args):
+    note = find_note(conn, args.note)
+    text = note_text(args)
+    if text == note["text"]:
+        warn(f"note {args.note} already says that: nothing written")
+        return False
+    change_note(conn, note, text=text)
+    warn_references(conn, text, "note")
+    return True
+
+
+# Hide a note, which `restore-note` brings back: a deleted question is no longer open, a deleted answer leaves its
+# questions open (until restored, or answered again).
+def cmd_delete_note(conn, args):
+    change_note(conn, find_note(conn, args.note), deleted=1)
+    return True
+
+
+def cmd_restore_note(conn, args):
+    change_note(conn, find_note(conn, args.note, deleted=True), deleted=0)
+    return True
+
+
+# An existing live note of an item, as `ask --note` and `answer --note` mark it; an error when the note
+# does not exist, is deleted or belongs to another item.
+def existing_note(conn, note_id, item_id):
+    note = find_note(conn, note_id)
     if note["item_id"] != item_id:
         raise TrackError(f"note {note_id} is not a note of #{item_id}")
     return note
@@ -1287,12 +1368,10 @@ def cmd_ask(conn, args):
 def cmd_answer(conn, args):
     questions = []
     for note_id in args.notes:
-        question = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
-        if question is None:
-            raise TrackError(f"no note {note_id}")
+        question = find_note(conn, note_id)
         if not is_question(conn, note_id):
             raise TrackError(f"note {note_id} is not a question")
-        answer = conn.execute("SELECT note_id FROM answers WHERE question_id = ?", (note_id,)).fetchone()
+        answer = conn.execute(f"SELECT note_id FROM {LIVE_ANSWERS} WHERE question_id = ?", (note_id,)).fetchone()
         if answer is not None:
             raise TrackError(f"note {note_id} is already answered (note {answer['note_id']})")
         questions.append(question)
@@ -1307,7 +1386,8 @@ def cmd_answer(conn, args):
             raise TrackError(f"note {note_id} is older than question {question['id']}")
     if is_question(conn, note_id):
         raise TrackError(f"note {note_id} is a question")
-    conn.executemany("INSERT INTO answers (question_id, note_id) VALUES (?, ?)",
+    # A question whose answer was deleted takes the new one in its place.
+    conn.executemany("INSERT OR REPLACE INTO answers (question_id, note_id) VALUES (?, ?)",
                      [(question["id"], note_id) for question in questions])
     print(f"note {note_id}")
     return True
@@ -1575,9 +1655,9 @@ class ReportData:
 # was answered (None while open).
 def question_rows(conn, data):
     rows = conn.execute(
-        "SELECT n.id AS note_id, n.item_id, n.date AS asked, a.date AS answered FROM notes n "
-        "JOIN questions q ON q.note_id = n.id LEFT JOIN answers x ON x.question_id = n.id "
-        "LEFT JOIN notes a ON a.id = x.note_id ORDER BY n.id").fetchall()
+        "SELECT n.id AS note_id, n.item_id, n.date AS asked, a.date AS answered FROM current_notes n "
+        f"JOIN questions q ON q.note_id = n.id LEFT JOIN {LIVE_ANSWERS} x ON x.question_id = n.id "
+        "LEFT JOIN notes a ON a.id = x.note_id WHERE n.deleted = 0 ORDER BY n.id").fetchall()
     return [row for row in rows if row["item_id"] in data.items]
 
 
@@ -1955,6 +2035,7 @@ def build_parser():
     p.add_argument("id", type=item_id)
     p.add_argument("--version", type=int, help="an older version instead of the latest")
     p.add_argument("--deleted", action="store_true", help="allow a deleted item")
+    p.add_argument("--deleted-notes", action="store_true", help="the deleted notes too, marked")
     p.add_argument("--expand", action="store_true", help="each reference followed by the title it names")
     p.set_defaults(func=cmd_show)
 
@@ -2013,6 +2094,20 @@ def build_parser():
     p.add_argument("text", nargs="?")
     p.add_argument("--file", help="'-' reads stdin")
     p.set_defaults(func=cmd_note)
+
+    p = sub.add_parser("edit-note", help="replace a note's text (its earlier texts kept in its history)")
+    p.add_argument("note", type=int, metavar="NOTE")
+    p.add_argument("text", nargs="?")
+    p.add_argument("--file", help="'-' reads stdin")
+    p.set_defaults(func=cmd_edit_note)
+
+    p = sub.add_parser("delete-note", help="hide a note (logical: restore-note brings it back)")
+    p.add_argument("note", type=int, metavar="NOTE")
+    p.set_defaults(func=cmd_delete_note)
+
+    p = sub.add_parser("restore-note", help="bring a deleted note back")
+    p.add_argument("note", type=int, metavar="NOTE")
+    p.set_defaults(func=cmd_restore_note)
 
     p = sub.add_parser("ask", help="append a question note (or mark one with --note), open until answered; prints its note id")
     p.add_argument("id", type=item_id)
