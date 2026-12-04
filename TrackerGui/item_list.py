@@ -2,6 +2,8 @@
 open questions, closed/deleted) and its orders: the "next" order with rank moves, where each child follows its parent,
 indented, or a column's order (a click on its header; again, reversed). The search is the CLI's (`list --search`),
 asked a moment after typing stops, cleared by the red cross at its end; the other filters are instant."""
+import re
+
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLineEdit,
@@ -72,17 +74,24 @@ def next_key(row):
 # `rows` in the next order as a tree: each child right after its parent (ranked among its siblings),
 # each row a copy with its `depth` (0 at the top level). The chain of parents comes from `by_id`, every
 # loaded row, so a child keeps its place even when its parent is filtered out.
-def next_tree_order(rows, by_id):
+def next_tree_order(rows, by_id, reverse=False):
+    # Reversed: each level's key negated, so siblings come in the opposite order, a parent (a shorter chain) still
+    # before its children.
+    level_key = (lambda row: tuple(-value for value in next_key(row))) if reverse else next_key
+
     def chain(row):
         keys = []
         while row is not None:
-            keys.append(next_key(row))
+            keys.append(level_key(row))
             row = by_id.get(row["parent"])
         return keys[::-1]
     keyed = [(chain(row), row) for row in rows]
     keyed.sort(key=lambda pair: pair[0])
     return [dict(row, depth=len(keys) - 1) for keys, row in keyed]
 
+
+# An item id in the search box: `#` and a whole number (`#12`, not `#12abc`).
+NAMED_ID = re.compile(r"#(\d+)\b")
 
 # The orders a column header sorts by, first click; a second click reverses it. Ties go by id, ascending.
 TYPE_ORDER = ("feature", "bug", "debt", "problem", "spec")
@@ -96,13 +105,14 @@ SORT_KEYS = {
 }
 
 
-# `rows` sorted by a column, reversed or not. Rank keeps the ranked items first either way, in the next order
-# (reversed: the next order backwards), and the unranked after them by id.
+# `rows` sorted by a column, reversed or not. Rank keeps the ranked items first either way, as the next order's tree
+# (children indented under their parent; reversed: each level's order backwards, a parent still above its children),
+# and the unranked after them by id.
 def sort_rows(rows, column, reverse, by_id):
     if column == "rank":
-        ranked = [dict(row, depth=0) for row in next_tree_order([r for r in rows if r["rank"] is not None], by_id)]
+        ranked = next_tree_order([r for r in rows if r["rank"] is not None], by_id, reverse)
         unranked = sorted((r for r in rows if r["rank"] is None), key=lambda row: row["item_id"])
-        return (ranked[::-1] if reverse else ranked) + unranked
+        return ranked + unranked
     by_id_first = sorted(rows, key=lambda row: row["item_id"])  # stable sorts: ties stay by id
     return sorted(by_id_first, key=SORT_KEYS[column], reverse=reverse)
 
@@ -138,6 +148,8 @@ class ItemList(QWidget):
         self.question_ids = set()
         # Ids matching the search text, from the CLI; None while the search box is empty.
         self.search_ids = None
+        # Ids named in the search box (`#12`): always listed.
+        self.named_ids = set()
         self.model = ItemModel()
         self._build()
 
@@ -252,9 +264,16 @@ class ItemList(QWidget):
             self.select(keep)
 
     # Ask the CLI which items match the search text, then filter.
+    # An item named in the search box (`#12`) is always listed, whatever the other filters: searching the texts for
+    # its id would only find what its references already show. The rest of the text is searched as usual.
     def _run_search(self):
-        query = self.search.text().strip()
-        self.search_ids = self.tracker.search_ids(query, deleted=self.show_deleted.isChecked()) if query else None
+        text = self.search.text()
+        self.named_ids = {int(match) for match in NAMED_ID.findall(text)}
+        query = NAMED_ID.sub(" ", text).strip()
+        if query:
+            self.search_ids = self.tracker.search_ids(query, deleted=self.show_deleted.isChecked())
+        else:
+            self.search_ids = set() if self.named_ids else None  # only ids: nothing else is listed
         self.apply_filters()
 
     # Filter and order the loaded rows; the search part uses the ids the CLI last returned.
@@ -264,6 +283,9 @@ class ItemList(QWidget):
         subject = self.subject.currentText() if self.subject.currentIndex() > 0 else None
         rows = []
         for row in self.all_rows:
+            if row["item_id"] in self.named_ids:
+                rows.append(row)
+                continue
             if types and row["type"] not in types:
                 continue
             if statuses and row["status"] not in statuses:

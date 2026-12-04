@@ -236,7 +236,13 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLESHEET)
-    window = MainWindow(Tracker(args.dir, (args.user or "").strip() or None, args.cli))
+    # A tracker that refuses the very first reads (no tracker folder, a refused user...) says why in a message: started
+    # without a console, the window would otherwise just never appear.
+    try:
+        window = MainWindow(Tracker(args.dir, (args.user or "").strip() or None, args.cli))
+    except CliError as error:
+        QMessageBox.critical(None, APP_NAME, f"The tracker could not be opened:\n\n{error}")
+        return 1
     window.show()
     return app.exec()
 
