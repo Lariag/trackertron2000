@@ -2,11 +2,12 @@
 open questions, closed/deleted) and its orders: the "next" order with rank moves, where each child follows its parent,
 indented, or a column's order (a click on its header; again, reversed). The search is the CLI's (`list --search`),
 asked a moment after typing stops, cleared by the red cross at its end; the other filters are instant."""
+import functools
 import re
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLineEdit,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHBoxLayout, QHeaderView, QLineEdit,
                                QTableView, QToolButton, QVBoxLayout, QWidget)
 
 from cli import STATUSES, TYPES
@@ -108,13 +109,40 @@ SORT_KEYS = {
 # `rows` sorted by a column, reversed or not. Rank keeps the ranked items first either way, as the next order's tree
 # (children indented under their parent; reversed: each level's order backwards, a parent still above its children),
 # and the unranked after them by id.
-def sort_rows(rows, column, reverse, by_id):
+# With `tree`, children stay under their parent (indented), each level sorted by the column; without, all flat.
+def sort_rows(rows, column, reverse, by_id, tree=True):
+    flat = (lambda rows: rows) if tree else (lambda rows: [dict(row, depth=0) for row in rows])
     if column == "rank":
         ranked = next_tree_order([r for r in rows if r["rank"] is not None], by_id, reverse)
         unranked = sorted((r for r in rows if r["rank"] is None), key=lambda row: row["item_id"])
-        return ranked + unranked
-    by_id_first = sorted(rows, key=lambda row: row["item_id"])  # stable sorts: ties stay by id
-    return sorted(by_id_first, key=SORT_KEYS[column], reverse=reverse)
+        return flat(ranked) + flat(unranked)
+    key = SORT_KEYS[column]
+
+    def compare(a, b):
+        ka, kb = key(a), key(b)
+        if ka != kb:
+            return (1 if ka > kb else -1) * (-1 if reverse else 1)
+        return a["item_id"] - b["item_id"]
+    if not tree:
+        return flat(sorted(rows, key=functools.cmp_to_key(compare)))
+
+    # Each row with its chain of ancestors (from every loaded row, so a child keeps its place under a parent the
+    # filters hide): compared level by level, a parent (a shorter chain) before its children.
+    def chain(row):
+        ancestors = []
+        while row is not None:
+            ancestors.append(row)
+            row = by_id.get(row["parent"])
+        return ancestors[::-1]
+
+    def compare_chains(a, b):
+        for x, y in zip(a[0], b[0]):
+            order = 0 if x is y else compare(x, y)
+            if order:
+                return order
+        return len(a[0]) - len(b[0])
+    keyed = sorted(((chain(row), row) for row in rows), key=functools.cmp_to_key(compare_chains))
+    return [dict(row, depth=len(ancestors) - 1) for ancestors, row in keyed]
 
 
 # A red cross, the search box's clear button.
@@ -189,6 +217,13 @@ class ItemList(QWidget):
                                  toolTip="Doing first, then the ranked items by rank; the rest after, by id. Children follow their parent")
         self.order.toggled.connect(self._order_toggled)
         row.addWidget(self.order)
+        # Children under their parent in a column's order too (the Next order always is); remembered.
+        self.tree = QCheckBox("Tree", toolTip="Children under their parent, indented, in a column's order too "
+                                              "(the Next order always is)")
+        self.tree.setChecked(QSettings("trackertron2000", "TrackerGui").value("tree", True, type=bool))
+        self.tree.toggled.connect(lambda on: (QSettings("trackertron2000", "TrackerGui").setValue("tree", on),
+                                              self.apply_filters()))
+        row.addWidget(self.tree)
         self.only_questions = QToolButton(text="\u2753 Questions", checkable=True,
                                           toolTip="Only the items with an unanswered question, closed ones included")
         self.only_questions.toggled.connect(self.apply_filters)
@@ -305,7 +340,7 @@ class ItemList(QWidget):
         if self.order.isChecked():
             rows = next_tree_order(rows, by_id)
         elif self.sort:
-            rows = sort_rows(rows, self.sort[0], self.sort[1], by_id)
+            rows = sort_rows(rows, self.sort[0], self.sort[1], by_id, self.tree.isChecked())
         self._show_sort()
         keep = self.current_id()
         self.model.set_rows(rows)
