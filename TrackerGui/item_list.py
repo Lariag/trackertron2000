@@ -132,7 +132,7 @@ class ItemList(QWidget):
         self.subject.currentIndexChanged.connect(self.apply_filters)
         row.addWidget(self.subject)
         self.order = QToolButton(text="Next order", checkable=True, checked=True,
-                                 toolTip="Doing first, then open items by rank; the rest after, by id. Children follow their parent")
+                                 toolTip="Doing first, then the ranked items by rank; the rest after, by id. Children follow their parent")
         self.order.toggled.connect(self.apply_filters)
         row.addWidget(self.order)
         self.only_questions = QToolButton(text="\u2753 Questions", checkable=True,

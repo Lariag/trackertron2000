@@ -13,6 +13,11 @@ STATUSES = ("draft", "open", "doing", "postponed", "done", "dropped")
 CLOSED = ("done", "dropped")
 
 
+# Whether an item can hold a rank, the CLI's rule: open/doing, or a spec, draft or open.
+def rankable(item):
+    return item["status"] in ("open", "doing") or (item["type"] == "spec" and item["status"] == "draft")
+
+
 class CliError(Exception):
     """The CLI refused: its one-line message."""
 
@@ -21,14 +26,20 @@ class Tracker:
     """Runs the CLI; each method is one command."""
 
     # `folder` is the project's tracker folder; None leaves it to the CLI (the TRACKER_DIR variable).
-    def __init__(self, folder=None):
+    # `user` is who writes, passed on every call (reads ignore it); None leaves it to TRACK_USER. `cli` is
+    # a script run in track.py's place with the same arguments (a wrapper of the CLI); None runs track.py.
+    def __init__(self, folder=None, user=None, cli=None):
         self.folder = folder
+        self.user = user
+        self.cli = cli
 
     # Run one command and return its stdout; a non-zero exit becomes a CliError with the stderr.
     def run(self, *args, as_json=False):
-        command = [sys.executable, TRACK]
+        command = [sys.executable, self.cli or TRACK]
         if self.folder:
             command += ["--dir", self.folder]
+        if self.user:
+            command += ["--user", self.user]
         if as_json:
             command.append("--json")
         command += [str(arg) for arg in args]
@@ -69,6 +80,10 @@ class Tracker:
 
     def history(self, item_id):
         return self.query("history", item_id)
+
+    # Both directions of an item's references: `mentions`, `missing` and `mentioned_by` (`refs`).
+    def refs(self, item_id):
+        return self.query("refs", item_id)
 
     def sections(self, item_id):
         return self.query("sections", item_id)

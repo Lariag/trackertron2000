@@ -102,6 +102,7 @@ apply.
 - **Before using it for the first time in a session, run `Tracker\track.bat guide`** and read it: the commands, the data model and how to work with it.
 - Use it only through the CLI. Never open or search `Tracker/tracker.db` or its dump as text: ask the CLI.
 - The GUI (`Tracker\tracker_gui.bat`) is for the user, not for the agent.
+- Every write passes the agent's own user, its model's name: `Tracker\track.bat --user "Claude Opus 5.5" <command>` (the model the session runs on). Reads need none.
 - Everything in the tracker (titles, bodies, notes, subjects) is in English.
 - Each type's sections are fixed in `Tracker/tracker.sections.json`, and the CLI enforces them on every write; only `###` subsections can be added. Read the spec, or just the section you need, before working on a topic.
 - Specs: `open` = validated, `draft` = an idea not yet final. Features: those for the current version are `open` and ranked (`track next`); those planned for later are `draft`.
@@ -121,6 +122,7 @@ apply.
 - **Antes de usarlo por primera vez en una sesión, ejecuta `Tracker\track.bat guide`** y léelo: sus comandos, su modelo de datos y cómo se trabaja con él.
 - Se usa solo a través del CLI. Nunca abras ni busques en `Tracker/tracker.db` ni en su dump como texto: pregunta al CLI.
 - La GUI (`Tracker\tracker_gui.bat`) es para el usuario, no para el agente.
+- Toda escritura pasa el usuario propio del agente, el nombre de su modelo: `Tracker\track.bat --user "Claude Opus 5.5" <comando>` (el modelo con el que corre la sesión). Las lecturas no lo necesitan.
 - Todo el contenido del tracker (títulos, cuerpos, notas, temas) está en español.
 - Las secciones de cada tipo están fijadas en `Tracker/tracker.sections.json`, y el CLI las comprueba en cada escritura; solo se añaden subsecciones (`###`). Lee la spec, o solo la sección que necesites, antes de trabajar en un tema.
 - Specs: `open` = validada; `draft` = idea no definitiva. Features: las de la versión actual están en `open` y ordenadas por rank (`track next`); las previstas para más adelante, en `draft`.

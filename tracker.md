@@ -35,6 +35,9 @@ project's root, as usual); `track guide` prints this file.
 - **Open questions are questions**: `track ask ID "..."` with the recommended proposal, the user's
   answer with `track answer NOTE "..."`, and what is decided goes into the item's body or its spec.
   `track questions` lists those still open.
+- **Every write says who writes**: `--user NAME` before the command (or the `TRACK_USER` variable);
+  a write without a user is refused. A user is only a name, no password. An agent writes as itself
+  (`--user "Claude Opus 5.5"`, its model's name), never as the person it works for. Reads need none.
 - **The GUI is the user's**, not the agent's. The agent uses the CLI.
 - **Never change the tracker repository** while using the tracker: everything a project's tracker
   writes is in its tracker folder.
@@ -61,6 +64,7 @@ document).
 | `title` | one line |
 | `body` | markdown, any length, in the type's fixed sections (see below) |
 | `closed` | `YYYY-MM-DD`, set when the status becomes `done` or `dropped`, cleared when reopened |
+| `user_id` | who made this version (see **users**); the first version's user is the item's creator. Empty: unknown, written before users existed |
 | `parent` | the id of the item this one belongs to, or empty. Any item can be the parent of any item, of any type; an item has one parent at most, and never itself or one of its own descendants (refused). A parent's status is never worked out from its children: it is closed only by hand |
 
 **ranks**: `item_id`, `rank` - position in the "next" order, integers `1..k` over the `open`/`doing`
@@ -69,8 +73,21 @@ level, and each item's children make a list of their own, so a child's rank is i
 siblings. Closing, dropping, postponing or deleting removes the rank and renumbers the rest; changing an item's
 parent removes its rank (another list). Rank changes make no version.
 
-**notes**: `id`, `item_id`, `date` (`YYYY-MM-DD HH:MM`), `text` (markdown). A running log per item:
-what was tried, what was measured, what was decided. A bug investigation is its notes.
+**rank_changes**: `item_id`, `old_rank`, `new_rank` (empty: out of the list), `date`, `user_id` - every change
+of an item's own rank, for the record: `rank`, `set rank=`, `add --rank`, and the rank an item loses by being
+closed, dropped, postponed, deleted or moved to another parent. The siblings renumbered by it are not logged,
+nor a rank set to the one it had. No command shows it.
+
+**notes**: `id`, `item_id`, `date` (`YYYY-MM-DD HH:MM`), `text` (markdown), `user_id` (who wrote it; empty:
+unknown). A running log per item: what was tried, what was measured, what was decided. A bug
+investigation is its notes.
+
+**users**: `id`, `name`, `first_use`, `last_item`, `last_note`, `last_rank`. A user is a plain name given by
+each write (`--user`), not an account: there is no list of users to keep, and a name's row is made the first
+time it writes. The table only keeps names out of every row. Names are trimmed and compared ignoring case
+(the first spelling is kept). `first_use` is the first write, and each `last_` the last change of that kind
+(a version of an item; a note, including marking one as a question or an answer; a rank). Reads never
+touch it.
 
 **questions**: `note_id` - the notes that are questions. **answers**: `question_id`, `note_id` - the
 note that answers each question: a question has one answer, and one note (of the same item, later
@@ -106,6 +123,8 @@ or `-` for a `doing` item without one. Two examples, from two projects in two la
 #42  bug      doing   Multiplayer  A root change desyncs a client on a dedicated server
 ```
 
+Options are taken by their full name only: `--user`, never a shortened `--use` (refused as unknown).
+
 Every `ID` argument (and `--mentions ID`) takes the id bare or with its `#` (`42` or `#42`), so what
 `add` prints can be passed straight to the next command.
 
@@ -118,7 +137,7 @@ Every `ID` argument (and `--mentions ID`) takes the id bare or with its `#` (`42
 | `track refs ID [--type T]` | both directions of an item's references: the items its body and notes mention (a missing or deleted id is listed as such) and the items whose body or notes mention it; a reference only in notes says `(in notes)`. `--type` keeps only references of that type |
 | `track refs --check` | every wrong reference in the bodies of the live items, by item: `Specs: #12 is deleted`. Notes are never checked |
 | `track show ID [--version N] [--deleted] [--expand]` | the header, the body (raw markdown) and the notes, oldest first; a question is marked `[question N, open]` or `[question N, answered in M]`, an answer `[answer M to N, N2]`. `--version N` shows an older version, `--deleted` allows a deleted item. `--expand` follows each reference of the body and the notes with what it names: `#12 «Title»`, `#12 (deleted)` or `#12 (missing)` |
-| `track history ID` | one line per version: `vN date type status subject title [DELETED] [parent #P]` |
+| `track history ID` | one line per version: `vN date user type status subject title [DELETED] [parent #P]` (`?` for an unknown user) |
 | `track add TYPE "title" [--subject X] [--status draft\|open] [--body TEXT \| --body-file PATH] [--rank N] [--parent ID]` | new item; default status `open`, unranked (`--rank`: its position in its parent's list, or the top level's). Without a body, the body is the type's sections, empty; a body given must follow them. Prints the new id |
 | `track sections ID` | the body's markdown headings, one per line |
 | `track sections --check` | every live item whose body does not follow its type's sections, each followed by what was expected and what was found; nothing when all do |
@@ -135,6 +154,7 @@ Every `ID` argument (and `--mentions ID`) takes the id bare or with its `#` (`42
 | `track rank ID N` | insert the item at position `N` of its ranked list, its parent's or the top level's (shifting the rest); `N = 0` sends it to the backlog. Only `open`/`doing` items and specs (`draft` or `open`) can be ranked |
 | `track delete ID` / `track restore ID` | logical delete (the item disappears from every command, its rank is removed) and its undo. `delete` warns when live bodies still mention the item, or when it has children (out of `next` with it) |
 | `track subjects` | the distinct subjects with their open counts |
+| `track users` | every user who has written, in the order they first did: the first write and the last change of items, notes and ranks |
 | `track report` | the statistics of the live items, always as JSON (see **Report** below). Reads only |
 | `track export DIR` | write the latest, non-deleted items as markdown files into a new `DIR/tracker_export_<YYYY-MM-DD_HHMMSS>/`; prints the folder. Reads only |
 | `track dump` | rewrite the SQL dump (done automatically after every change) |
@@ -269,17 +289,20 @@ report** is `item_id`, `title`, `type`, `status`, `subject`, then the list's own
 **JSON.** `--json` before the command makes the reading commands print JSON (it is what the GUI reads).
 **An item's id is always `item_id`, in every JSON output, and nothing else names an item**:
 - **An item row** (`list`, `next`, `show`, and each entry of `refs` and `questions`): `item_id`, `version`,
-  `changed`, `type`, `status`, `subject`, `title`, `body`, `closed`, `deleted`, `parent`, `created`, `rank`. `list` adds
+  `changed`, `type`, `status`, `subject`, `title`, `body`, `closed`, `deleted`, `parent`, `created`, `rank`,
+  `created_by` (who made its first version) and `changed_by` (who made this one), names or null when unknown. `list` adds
   `notes_text` (every note of the item, joined); `list`/`next --section` add `section`; `show` adds `notes` and `children` (item rows, in the next order) (and,
   with `--expand`, `expanded_body` and `expanded_parent`, the parent's reference with its title); `next` adds
   `depth` (0 at the top of the list, 1 for a child shown under it...); `questions` adds `note_id` (the question's note number), `asked` (its date)
   and `text`; a `refs` entry adds `in`.
 - **A version row** (`history`, `show --version N`): the same columns as an item row's first eleven, `item_id` to
-  `parent`; `show --version` adds `created` and a null `rank`.
+  `parent`, and `changed_by`; `show --version` adds `created`, a null `rank` and `created_by`.
 - **A note** (each entry of `show`'s `notes`): `id` is **the note's own number** (what `note`, `ask` and
   `answer` print, and what `answer`/`ask --note` take), never an item; `item_id` is its item's. It also carries
-  `date`, `text`, `question`, `answered_by` and `answers` (the list of questions it answers; and, with
-  `--expand`, `expanded_text`).
+  `date`, `user` (who wrote it, or null), `text`, `question`, `answered_by` and `answers` (the list of questions
+  it answers; and, with `--expand`, `expanded_text`).
+- `users` gives `{"name", "first_use", "last_item", "last_note", "last_rank"}`. No row carries a user's row id:
+  users are named.
 - No row carries the database's internal row ids: the versions table's own `id` is left out on purpose (it once
   came through as `id` and read as an item's id named another item, or none). A database made before that is
   brought up to date the first time any command opens it.
@@ -360,10 +383,14 @@ folder.
 
 ## The GUI
 
-A project's `tracker_gui.bat` opens a PySide6 window on its folder for the user. Everything it does
-is a `track.py` call, so it can never do something the CLI cannot. Its rendered views (the body, the
+A project's `tracker_gui.bat` opens a PySide6 window on its folder for the user, writing as the user
+given to it (`tracker_gui.bat --user NAME`, or `TRACK_USER`), whose name the window's title shows.
+Everything it does is a `track.py` call, so it can never do something the CLI cannot. An item's header
+says who created it and who made its latest version, each note who wrote it, and the history who made
+each version. Its rendered views (the body, the
 notes, the history) show the texts from `show --expand`, so every reference carries its title. An
-item is shown in one of two modes, switched with the Edit button or Ctrl+E: view mode (the default)
+item is shown in one of two modes (the Reload button, or Ctrl+R, reads it again without reloading the list,
+which F5 does), switched with the Edit button or Ctrl+E: view mode (the default)
 only reads, with the body and notes rendered and every field and writing action locked in place;
 edit mode has the plain editor instead of the rendered body, the note input and the actions. In the
 notes, a question is marked ❓ (open) or ✅ (answered) and an answer 💬, with the note numbers; the

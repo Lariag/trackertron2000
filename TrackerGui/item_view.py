@@ -3,16 +3,19 @@ reads: the body and the notes rendered, with every reference carrying its title,
 writing action locked in its place. Edit mode writes: header fields save as soon as they are
 committed, the body is a plain editor that saves on Ctrl+S (or when leaving the item or the mode,
 after asking), notes are added with Ctrl+Enter, and the actions (done, drop, delete...) are one
-click each. In both, the sections outline jumps to a heading."""
+click each. In both, the sections outline jumps to a heading, every reference (`#12`) in the rendered
+body and the notes is a link that opens its item, the parent is a link in view mode, and the
+references pane (toggled) lists what the item mentions and what mentions it."""
 import html
+import re
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                               QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter,
-                               QTextEdit, QToolButton, QVBoxLayout, QWidget)
+                               QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+                               QSplitter, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
-from cli import CLOSED, CliError, STATUSES, TYPES
+from cli import CLOSED, CliError, STATUSES, TYPES, rankable
 from dialogs import AddSectionDialog, HistoryDialog
 
 
@@ -37,8 +40,42 @@ def note_markdown(note):
         mark = f"{ANSWER} *Answer {note['id']} to {', '.join(str(i) for i in note['answers'])}* — "
     else:
         mark = ""
-    return f"**{note['date']}** — {mark}{note['expanded_text']}"
+    return f"**{note['date']}**{by(note['user'], ' · *', '*')} — {mark}{note['expanded_text']}"
 
+
+# Who wrote something, after its date: `prefix + name + suffix` (` by NAME` by default); nothing when the
+# CLI does not know (written before users existed).
+def by(name, prefix=" by ", suffix=""):
+    return f"{prefix}{name}{suffix}" if name else ""
+
+
+
+# A reference to an item, the CLI's rule (track.py REFERENCE), and the code in a markdown text (a fence
+# or a span), where a link would show as its raw text.
+REFERENCE = re.compile(r"(?<![\w#&])#(\d+)\b")
+CODE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
+
+
+# A markdown text with each reference outside code made a link (`item:12`) that the views open.
+def linked_markdown(text):
+    parts = CODE.split(text or "")
+    for i in range(0, len(parts), 2):  # the even parts are outside code
+        parts[i] = REFERENCE.sub(lambda m: f"[{m.group(0)}](item:{m.group(1)})", parts[i])
+    return "".join(parts)
+
+
+# A read-only rendered text whose item links (`item:12`) ask to open the item; a web link opens in the
+# browser, and nothing is followed inside the view.
+def item_browser(open_requested):
+    browser = QTextBrowser(openLinks=False)
+
+    def clicked(url):
+        if url.scheme() == "item" and url.path().isdigit():
+            open_requested.emit(int(url.path()))
+        elif url.scheme() in ("http", "https"):
+            QDesktopServices.openUrl(url)
+    browser.anchorClicked.connect(clicked)
+    return browser
 
 
 # The parent and children line of an item, as rich text with each one a link (its id): the parent with its
@@ -101,7 +138,17 @@ class ItemView(QWidget):
         self.restore_button.clicked.connect(self._restore)
         self.history_button = QPushButton("History")
         self.history_button.clicked.connect(self._history)
-        for button in (self.done_button, self.drop_button, self.restore_button, self.delete_button, self.history_button):
+        # Reload only the item shown (one read, not the whole list as F5 does); a pending body is offered first.
+        self.reload_button = QPushButton("Reload", toolTip="Reload this item (Ctrl+R)")
+        self.reload_button.clicked.connect(self.reload)
+        QShortcut(QKeySequence("Ctrl+R"), self, activated=self.reload)
+        self.settings = QSettings("trackertron2000", "TrackerGui")
+        self.refs_toggle = QToolButton(text="References", checkable=True,
+                                       checked=self.settings.value("refs_visible", False, type=bool),
+                                       toolTip="Show what this item mentions and what mentions it")
+        self.refs_toggle.toggled.connect(self._toggle_refs)
+        for button in (self.done_button, self.drop_button, self.restore_button, self.delete_button, self.history_button,
+                       self.reload_button, self.refs_toggle):
             top.addWidget(button)
         layout.addLayout(top)
 
@@ -123,11 +170,15 @@ class ItemView(QWidget):
         self.parent_id = QSpinBox(toolTip="The parent item's id; 0 = none", specialValueText="none")
         self.parent_id.setRange(0, 999999)
         self.parent_id.editingFinished.connect(self._set_parent)
+        # In view mode the parent is a link that opens it, in place of the spin box.
+        self.parent_link = QLabel(textFormat=Qt.RichText, toolTip="Open the parent")
+        self.parent_link.linkActivated.connect(lambda link: self.open_requested.emit(int(link)))
         self.dates = QLabel(objectName="muted")
         for label, widget in (("type", self.type), ("status", self.status), ("subject", self.subject), ("rank", self.rank),
                               ("parent", self.parent_id)):
             fields.addWidget(heading(label.upper()))
             fields.addWidget(widget)
+        fields.addWidget(self.parent_link)
         fields.addStretch()
         fields.addWidget(self.dates)
         layout.addLayout(fields)
@@ -176,19 +227,32 @@ class ItemView(QWidget):
         body_split.addWidget(self.editor_box)
 
         # The rendered body, in view mode; the editor takes its place in edit mode.
-        self.preview = QTextEdit(readOnly=True)
+        self.preview = item_browser(self.open_requested)
         body_split.addWidget(self.preview)
+
+        # The references pane: what the item mentions, then what mentions it; a click opens one.
+        self.refs_box = QWidget()
+        refs_layout = QVBoxLayout(self.refs_box)
+        refs_layout.setContentsMargins(0, 0, 0, 0)
+        refs_layout.setSpacing(4)
+        refs_layout.addWidget(heading("REFERENCES"))
+        self.refs = QListWidget()
+        self.refs.itemClicked.connect(self._open_ref)
+        self.refs.itemActivated.connect(self._open_ref)
+        refs_layout.addWidget(self.refs)
+        body_split.addWidget(self.refs_box)
         body_split.setStretchFactor(0, 0)
         body_split.setStretchFactor(1, 1)
         body_split.setStretchFactor(2, 1)
-        body_split.setSizes([160, 900, 900])
+        body_split.setStretchFactor(3, 0)
+        body_split.setSizes([160, 900, 900, 300])
 
         notes_box = QWidget()
         notes_layout = QVBoxLayout(notes_box)
         notes_layout.setContentsMargins(0, 0, 0, 0)
         notes_layout.setSpacing(4)
         notes_layout.addWidget(heading("NOTES"))
-        self.notes = QTextEdit(readOnly=True)
+        self.notes = item_browser(self.open_requested)
         notes_layout.addWidget(self.notes, 1)
         self.note_row = QWidget()
         note_row = QHBoxLayout(self.note_row)
@@ -246,6 +310,8 @@ class ItemView(QWidget):
             self.dates.setText("")
             self.family.setText("")
             self.family.setVisible(False)
+            self.parent_link.setText("")
+            self.refs.clear()
             self._apply_mode()
             self._loading = False
             self._set_dirty(False)
@@ -257,16 +323,20 @@ class ItemView(QWidget):
         self.subject.setText(item["subject"])
         self.rank.setValue(item["rank"] or 0)
         self.parent_id.setValue(item["parent"] or 0)
+        parent = item["parent"]
+        self.parent_link.setText(f'<a href="{parent}">#{parent}</a>' if parent is not None else "none")
         self.family.setText(family_text(item))
         self.family.setVisible(bool(self.family.text()))
         closed = f"   closed {item['closed']}" if item["closed"] else ""
         deleted = "   DELETED" if item["deleted"] else ""
-        self.dates.setText(f"created {item['created']}{closed}   v{item['version']} {item['changed']}{deleted}")
+        self.dates.setText(f"created {item['created']}{by(item['created_by'])}{closed}   "
+                           f"v{item['version']} {item['changed']}{by(item['changed_by'])}{deleted}")
         self.editor.setPlainText(item["body"])
-        self.preview.setMarkdown(item["expanded_body"])
-        self.notes.setMarkdown("\n\n".join(note_markdown(n) for n in item["notes"]) or "*No notes yet.*")
+        self.preview.setMarkdown(linked_markdown(item["expanded_body"]))
+        self.notes.setMarkdown(linked_markdown("\n\n".join(note_markdown(n) for n in item["notes"])) or "*No notes yet.*")
         self.notes.moveCursor(QTextCursor.End)
         self._refresh_outline()
+        self._refresh_refs()
         self.restore_button.setVisible(bool(item["deleted"]))
         for button in (self.done_button, self.drop_button, self.delete_button):
             button.setVisible(not item["deleted"])
@@ -281,13 +351,16 @@ class ItemView(QWidget):
         self.editor_box.setVisible(self.editing)
         self.preview.setVisible(not self.editing)
         self.note_row.setVisible(self.editing)
+        self.parent_id.setVisible(self.editing)
+        self.parent_link.setVisible(not self.editing)
+        self.refs_box.setVisible(self.refs_toggle.isChecked())
         item = self.item
         editing = self.editing and item is not None
         self.title.setReadOnly(not editing)
         for widget in (self.type, self.status, self.subject, self.parent_id, self.add_section_button, self.delete_button,
                        self.restore_button):
             widget.setEnabled(editing)
-        self.rank.setEnabled(editing and item["status"] in ("open", "doing"))
+        self.rank.setEnabled(editing and rankable(item))
         self.done_button.setEnabled(editing and item["status"] not in CLOSED)
         self.drop_button.setEnabled(editing and item["status"] not in CLOSED)
 
@@ -309,6 +382,48 @@ class ItemView(QWidget):
                 self.outline.item(self.outline.count() - 1).setData(Qt.UserRole, section)
         except CliError as error:
             self.error.emit(str(error))
+
+    # Show or hide the references pane, remembered between sessions; read only while it shows.
+    def _toggle_refs(self, visible):
+        self.settings.setValue("refs_visible", visible)
+        self.refs_box.setVisible(visible)
+        self._refresh_refs()
+
+    # The references pane's lines: a heading for each direction, then one line per item (a missing or
+    # deleted one greyed, not openable), each with where it is when that is only in the notes.
+    def _refresh_refs(self):
+        self.refs.clear()
+        if not self.item or not self.refs_toggle.isChecked():
+            return
+        try:
+            refs = self.tracker.refs(self.item["item_id"])
+        except CliError as error:
+            self.error.emit(str(error))
+            return
+
+        def add(text, item_id=None, enabled=True):
+            entry = QListWidgetItem(text)
+            entry.setData(Qt.UserRole, item_id)
+            if item_id is None:
+                entry.setFlags(Qt.ItemIsEnabled if enabled else Qt.NoItemFlags)
+            self.refs.addItem(entry)
+
+        where = lambda row: "" if "body" in row["in"] else "  (in notes)"
+        line = lambda row: f"#{row['item_id']}  {row['status']}  {row['title']}{where(row)}"
+        add(f"MENTIONS ({len(refs['mentions']) + len(refs['missing'])})")
+        for row in refs["mentions"]:
+            add(line(row), row["item_id"])
+        for row in refs["missing"]:
+            add(f"#{row['item_id']}  ({row['state']}){where(row)}", enabled=False)
+        add("")
+        add(f"MENTIONED BY ({len(refs['mentioned_by'])})")
+        for row in refs["mentioned_by"]:
+            add(line(row), row["item_id"])
+
+    def _open_ref(self, entry):
+        item_id = entry.data(Qt.UserRole)
+        if item_id is not None:
+            self.open_requested.emit(item_id)
 
     # --- body ---
 

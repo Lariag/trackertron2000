@@ -58,6 +58,10 @@ Index:
 - unreadable text files: a missing file or a folder given for a text is refused by name, no traceback, nothing written
 - ranked specs: draft and open specs ranked (a draft feature not); in next as the header of their children, shown with none; exported
 - list --sort mentions: by how many other live items the body mentions (itself, repeats, deleted and missing ones not counted); with the filters; JSON count
+- users: a write needs one (--user or TRACK_USER), a read none; names trimmed, case ignored, first spelling kept; created_by/changed_by and each note's user in show, history and JSON; `users` and its dates by kind; reads write nothing
+- rank log: each change of an item's own rank logged with its user (rank, add --rank, set rank=, close, postpone, delete, parent change); siblings' renumbering and unchanged ranks not; never in the reading commands
+- old database without users: its rows unknown (no name, `?` in history), new writes by their user
+- no shortened options: `--use` is not `--user`, nor `--body-fi` `--body-file`, globally and in every command
 """
 import json
 import os
@@ -87,11 +91,14 @@ class TrackTest(unittest.TestCase):
     # Run the CLI on the test's tracker folder (`folder=None` passes no --dir), with `stdin` as its
     # standard input and `tracker_dir` as TRACKER_DIR (never the caller's own); returns (exit code,
     # stdout lines, stderr). The input goes in as raw bytes so `\r\n` and `\r` reach the CLI untranslated.
-    def run_track(self, *args, stdin=None, folder="", tracker_dir=None):
+    # `user` goes in as TRACK_USER (never the caller's own; None sets none).
+    def run_track(self, *args, stdin=None, folder="", tracker_dir=None, user="Tester"):
         folder = self.dir.name if folder == "" else folder
-        env = {key: value for key, value in os.environ.items() if key != "TRACKER_DIR"}
+        env = {key: value for key, value in os.environ.items() if key not in ("TRACKER_DIR", "TRACK_USER")}
         if tracker_dir is not None:
             env["TRACKER_DIR"] = tracker_dir
+        if user is not None:
+            env["TRACK_USER"] = user
         result = subprocess.run([sys.executable, TRACK, *(["--dir", folder] if folder else []), *args], env=env,
                                 capture_output=True, input=None if stdin is None else stdin.encode("utf-8"))
         result.stdout = result.stdout.decode("utf-8")
@@ -158,7 +165,7 @@ class TrackTest(unittest.TestCase):
         self.assertEqual(self.add("bug", "Second", "--subject", "Physics", "--status", "draft"), 2)
         lines = self.ok("show", "1")
         self.assertEqual(lines[0], "#1 feature open  []  First")
-        self.assertTrue(lines[1].startswith(f"created {datetime.now().strftime('%Y-%m-%d')}  v1 "), lines[1])
+        self.assertTrue(lines[1].startswith(f"created {datetime.now().strftime('%Y-%m-%d')} by Tester  v1 "), lines[1])
         self.assertEqual(self.ok("show", "2")[0], "#2 bug draft  [Physics]  Second")
         self.assertIn("unknown type", self.fails("add", "wish", "x"))
         self.assertIn("unknown status", self.fails("add", "bug", "x", "--status", "next"))
@@ -1528,6 +1535,146 @@ class TrackTest(unittest.TestCase):
             {"date": "2026-01-03", "created": 0, "closed": 0, "asked": 0, "answered": 0, "not_closed": 3},
             {"date": "2026-01-04", "created": 0, "closed": 0, "asked": 1, "answered": 0, "not_closed": 3}])
         self.assertEqual((activity[-1]["date"], activity[-1]["not_closed"]), (datetime.now().strftime("%Y-%m-%d"), 3))
+
+
+    # --- users ---
+    def as_json(self, *args, user="Tester"):
+        code, lines, err = self.run_track("--json", *args, user=user)
+        self.assertEqual(code, 0, err)
+        return json.loads("\n".join(lines))
+
+    def users(self):
+        return {user["name"]: user for user in self.as_json("users")}
+
+    def test_users(self):
+        # A write needs a user, from --user or TRACK_USER; nothing is written without one.
+        code, _, err = self.run_track("add", "feature", "A", user=None)
+        self.assertEqual((code, err), (1, "track: a write needs a user: pass --user NAME or set TRACK_USER"))
+        code, _, err = self.run_track("--user", "   ", "add", "feature", "A", user=None)  # blank is none
+        self.assertEqual(code, 1, err)
+        self.assertEqual(self.ok("list"), [])
+        self.assertEqual(self.as_json("users"), [])
+        self.ok("--user", "  Lara ", "add", "feature", "A")  # --user first, trimmed
+        self.ok("set", "1", "title=A2")  # TRACK_USER (Tester)
+        self.ok("--user", "lara", "note", "1", "a note")  # the same user, case ignored
+        self.ok("--user", "Claude Opus 5.5", "ask", "1", "why?")
+        self.assertEqual(list(self.users()), ["Lara", "Tester", "Claude Opus 5.5"])  # first spelling kept
+
+        # Reads need no user and ignore one, writing nothing (no user made, no file touched).
+        for name in (None, "Someone"):
+            code, lines, err = self.run_track("show", "1", user=name)
+            self.assertEqual(code, 0, err)
+        with open(self.db, "rb") as f, open(self.dump, "rb") as g:
+            before = (f.read(), g.read())
+        for args in (("list",), ("next",), ("history", "1"), ("questions",), ("users",), ("report",)):
+            self.assertEqual(self.run_track("--user", "Reader", *args, user=None)[0], 0, args)
+        with open(self.db, "rb") as f, open(self.dump, "rb") as g:
+            self.assertEqual((f.read(), g.read()), before)
+        self.assertNotIn("Reader", self.users())
+
+        # Who created the item (its first version's user) and who made the latest version.
+        item = self.as_json("show", "1")
+        self.assertEqual((item["created_by"], item["changed_by"]), ("Lara", "Tester"))
+        self.assertEqual([(n["text"], n["user"]) for n in item["notes"]], [("a note", "Lara"), ("why?", "Claude Opus 5.5")])
+        for row in (item, *item["notes"], self.as_json("list")[0]):
+            self.assertNotIn("user_id", row)  # names, never the users' row ids
+        self.assertEqual(self.as_json("list")[0]["created_by"], "Lara")
+        old = self.as_json("show", "1", "--version", "1")
+        self.assertEqual((old["created_by"], old["changed_by"]), ("Lara", "Lara"))
+        self.assertEqual([row["changed_by"] for row in self.as_json("history", "1")], ["Lara", "Tester"])
+        today = datetime.now().strftime("%Y-%m-%d")
+        lines = self.ok("show", "1")
+        self.assertRegex(lines[1], rf"^created {today} by Lara  v2 {today} \d\d:\d\d by Tester$")
+        self.assertRegex(lines[-2], r"^- \S+ \S+ by Lara: a note$")
+        self.assertRegex(lines[-1], r"^- \S+ \S+ by Claude Opus 5.5 \[question 2, open\]: why\?$")
+        history = self.ok("history", "1")
+        self.assertRegex(history[0], r"^v1   \S+ \S+  Lara    feature ")
+        self.assertRegex(history[1], r"^v2   \S+ \S+  Tester  feature .* A2$")
+
+        # Each user's first write and the last change of each kind; a kind never written stays empty.
+        users = self.users()
+        self.assertEqual({name: (u["first_use"][:10], u["last_item"], u["last_note"], u["last_rank"])
+                          for name, u in users.items()},
+                         {"Lara": (today, users["Lara"]["first_use"], users["Lara"]["last_note"], None),
+                          "Tester": (today, users["Tester"]["first_use"], None, None),
+                          "Claude Opus 5.5": (today, None, users["Claude Opus 5.5"]["first_use"], None)})
+        self.assertIsNotNone(users["Lara"]["last_note"])
+        self.ok("--user", "Lara", "rank", "1", "1")
+        self.assertIsNotNone(self.users()["Lara"]["last_rank"])
+        lines = self.ok("users")
+        self.assertEqual([line.split("  ")[0].strip() for line in lines], ["Lara", "Tester", "Claude Opus 5.5"])
+        self.assertIn("last: item ", lines[0])
+
+        # Marking an existing note (ask/answer --note) is a note write: it needs a user.
+        self.ok("note", "1", "plain")
+        code, _, err = self.run_track("ask", "1", "--note", "3", user=None)
+        self.assertEqual(code, 1, err)
+        self.ok("--user", "Marker", "ask", "1", "--note", "3")
+        self.assertIsNotNone(self.users()["Marker"]["last_note"])
+
+    # The rank log as (item, old rank, new rank, user), oldest first.
+    def rank_log(self):
+        conn = sqlite3.connect(self.db)
+        rows = conn.execute("SELECT r.item_id, r.old_rank, r.new_rank, u.name FROM rank_changes r "
+                            "JOIN users u ON u.id = r.user_id ORDER BY r.id").fetchall()
+        conn.close()
+        return rows
+
+    def test_rank_log(self):
+        self.add("feature", "A", "--rank", "1")            # None -> 1
+        self.add("feature", "B", "--rank", "1")            # None -> 1; A's shift to 2 is not logged
+        self.add("feature", "C")
+        self.assertEqual(self.rank_log(), [(1, None, 1, "Tester"), (2, None, 1, "Tester")])
+        self.ok("--user", "Lara", "rank", "3", "9")        # past the end: logged as the rank it got, 3
+        self.ok("rank", "3", "3")                          # unchanged: nothing
+        self.ok("set", "1", "rank=1")                      # 2 -> 1; B moves to 2, not logged
+        self.assertEqual(self.rank_log()[2:], [(3, None, 3, "Lara"), (1, 2, 1, "Tester")])
+        self.ok("close", "1")                              # its rank lost: 1 -> None
+        self.ok("set", "2", "status=postponed")            # B, now first: 1 -> None
+        self.ok("rank", "2", "0")                          # already out: nothing
+        self.assertEqual(self.rank_log()[4:], [(1, 1, None, "Tester"), (2, 1, None, "Tester")])
+        self.add("feature", "D", "--rank", "2")            # C is 1, D 2
+        self.ok("set", "4", "parent=3")                    # another list: 2 -> None
+        self.ok("delete", "3")                             # 1 -> None
+        self.assertEqual(self.rank_log()[6:], [(4, None, 2, "Tester"), (4, 2, None, "Tester"), (3, 1, None, "Tester")])
+        # The log is for the record: no reading command shows who ranked.
+        for row in self.as_json("list", "--all") + [self.as_json("show", "4")]:
+            self.assertFalse({"rank_changes", "ranked_by"} & set(row))
+
+    def test_old_database_gets_users(self):
+        # A database as the tracker made it before users: no users table, no user on versions and notes.
+        conn = sqlite3.connect(self.db)
+        conn.executescript(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT NOT NULL);"
+            "CREATE TABLE versions (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL, version INTEGER NOT NULL,"
+            " changed TEXT NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',"
+            " title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', closed TEXT, deleted INTEGER NOT NULL DEFAULT 0,"
+            " parent INTEGER, UNIQUE (item_id, version));"
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL, date TEXT NOT NULL, text TEXT NOT NULL);"
+            "INSERT INTO items (created) VALUES ('2026-01-01');"
+            "INSERT INTO versions (item_id, version, changed, type, status, title, body)"
+            f" VALUES (1, 1, '2026-01-01 10:00', 'feature', 'open', 'Old', '{self.make_body('feature')}');"
+            "INSERT INTO notes (item_id, date, text) VALUES (1, '2026-01-01 10:05', 'old note');")
+        conn.close()
+        item = self.as_json("show", "1")
+        self.assertEqual((item["created_by"], item["changed_by"], item["notes"][0]["user"]), (None, None, None))
+        self.assertRegex(self.ok("history", "1")[0], r"^v1   \S+ \S+  \?  feature ")
+        self.assertRegex(self.ok("show", "1")[1], r"^created \S+  v1 \S+ \S+$")  # unknown: no name
+        self.ok("--user", "Lara", "set", "1", "title=New")
+        item = self.as_json("show", "1")
+        self.assertEqual((item["created_by"], item["changed_by"]), (None, "Lara"))
+
+
+    # --- no shortened options ---
+    def test_no_abbreviations(self):
+        for args in (("--use", "Lara", "add", "feature", "A"), ("--us=Lara", "add", "feature", "A"),
+                     ("--di", self.dir.name, "list"), ("add", "feature", "A", "--subj", "X"),
+                     ("add", "feature", "A", "--body-fi", "-"), ("note", "1", "--fi", "-")):
+            code, _, err = self.run_track(*args, user=None, stdin="x")
+            self.assertEqual(code, 2, (args, err))  # argparse's usage error: nothing run
+        self.assertEqual(self.ok("list"), [])
+        self.add("feature", "A", "--subject", "X")  # the full names still work
+        self.assertEqual(self.ok("--user", "Lara", "note", "1", "--file", "-", stdin="x"), ["note 1 on #1"])
 
 
 if __name__ == "__main__":

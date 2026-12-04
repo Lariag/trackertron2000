@@ -115,10 +115,14 @@ class HistoryDialog(QDialog):
         split.setSizes([360, 540])
         layout.addWidget(split)
         try:
-            for version in tracker.history(item_id):
+            versions = tracker.history(item_id)
+            # Who made each version, after its date; `?` when unknown (written before users existed).
+            users = [version["changed_by"] or "?" for version in versions]
+            width = max((len(user) for user in users), default=0)
+            for version, user in zip(versions, users):
                 flag = "  DELETED" if version["deleted"] else ""
-                self.versions.addItem(f"v{version['version']:<3} {version['changed']}  {version['type']:<8} "
-                                      f"{version['status']:<7} {version['title']}{flag}")
+                self.versions.addItem(f"v{version['version']:<3} {version['changed']}  {user:<{width}}  "
+                                      f"{version['type']:<8} {version['status']:<7} {version['title']}{flag}")
                 self.versions.item(self.versions.count() - 1).setData(Qt.UserRole, version["version"])
         except CliError as error:
             self.view.setPlainText(str(error))
@@ -134,7 +138,8 @@ class HistoryDialog(QDialog):
             self.view.setPlainText(str(error))
             return
         head = (f"**#{item['item_id']} v{item['version']}** — {item['type']} / {item['status']} / "
-                f"{item['subject'] or '(no subject)'}  \n*{item['changed']}*\n\n# {item['title']}\n\n")
+                f"{item['subject'] or '(no subject)'}  \n*{item['changed']}"
+                f"{' by ' + item['changed_by'] if item['changed_by'] else ''}*\n\n# {item['title']}\n\n")
         self.view.setMarkdown(head + item["expanded_body"])
 
 

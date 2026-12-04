@@ -39,6 +39,10 @@ VERSION_COLUMNS = ("item_id", "version", "changed") + VERSIONED
 
 # The environment variable that names the tracker folder when --dir is not given.
 DIR_VARIABLE = "TRACKER_DIR"
+# The environment variable that names the user writing when --user is not given.
+USER_VARIABLE = "TRACK_USER"
+# The kinds of data a user changes, each with the date of their last change in `users` (`last_<kind>`).
+USER_KINDS = ("item", "note", "rank")
 # The database's file inside the tracker folder; the dump and the sections file are named after it.
 DB_NAME = "tracker.db"
 # The tracker repository (Tracker/track.py: two levels up) and the templates `init` copies from it.
@@ -75,13 +79,36 @@ CREATE TABLE IF NOT EXISTS versions (
     closed TEXT,
     deleted INTEGER NOT NULL DEFAULT 0,
     parent INTEGER,
+    user_id INTEGER REFERENCES users(id),
     UNIQUE (item_id, version)
 );
 CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     item_id INTEGER NOT NULL REFERENCES items(id),
     date TEXT NOT NULL,
-    text TEXT NOT NULL
+    text TEXT NOT NULL,
+    user_id INTEGER REFERENCES users(id)
+);
+-- The users who wrote, a row made on a name's first write: a user is only a name (no password), and
+-- this table only keeps it out of every row. The dates are each kind's last change (an item's version,
+-- a note, a rank). A user_id left empty elsewhere is unknown: written before users existed.
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    first_use TEXT NOT NULL,
+    last_item TEXT,
+    last_note TEXT,
+    last_rank TEXT
+);
+-- Every change of an item's own rank, for the record (never shown by the reading commands): the rank it
+-- had and the one it got (empty: out of the list). The renumbering of its siblings is not logged.
+CREATE TABLE IF NOT EXISTS rank_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id INTEGER NOT NULL REFERENCES items(id),
+    old_rank INTEGER,
+    new_rank INTEGER,
+    date TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id)
 );
 -- A note that is a question: open until a note answers it.
 CREATE TABLE IF NOT EXISTS questions (
@@ -99,15 +126,28 @@ CREATE TABLE IF NOT EXISTS ranks (
 );
 """
 
-# The latest version of every item, deleted or not, with its creation date and rank. Its columns are named: the
-# version row's own id is not one of them, so no item row carries an `id` that is not the item's.
+# The latest version of every item, deleted or not, with its creation date and rank, and the names of who
+# created it (its first version's user) and who made this version (null: unknown). Its columns are named: no
+# row id is one of them, so no item row carries an `id` that is not the item's.
+# The users of a version row `v` (joined with USERS_JOIN): who created its item and who made it.
+USERS_COLUMNS = ("(SELECT cu.name FROM versions first JOIN users cu ON cu.id = first.user_id\n"
+                 "         WHERE first.item_id = v.item_id AND first.version = 1) AS created_by,\n"
+                 "        u.name AS changed_by")
+USERS_JOIN = "LEFT JOIN users u ON u.id = v.user_id"
 LATEST_VIEW = (
     "CREATE VIEW latest AS\n"
-    f"    SELECT {', '.join('v.' + column for column in VERSION_COLUMNS)}, i.created, r.rank\n"
+    f"    SELECT {', '.join('v.' + column for column in VERSION_COLUMNS)}, i.created, r.rank,\n"
+    f"        {USERS_COLUMNS}\n"
     "    FROM versions v\n"
     "    JOIN items i ON i.id = v.item_id\n"
     "    LEFT JOIN ranks r ON r.item_id = v.item_id\n"
+    f"    {USERS_JOIN}\n"
     "    WHERE v.version = (SELECT MAX(version) FROM versions WHERE item_id = v.item_id)")
+
+# The columns a database made before them gets when opened: (table, column, its declaration).
+ADDED_COLUMNS = (("versions", "parent", "INTEGER"),
+                 ("versions", "user_id", "INTEGER REFERENCES users(id)"),
+                 ("notes", "user_id", "INTEGER REFERENCES users(id)"))
 
 
 class TrackError(Exception):
@@ -130,17 +170,19 @@ def connect(db_path):
         with open(dump_path(db_path), encoding="utf-8") as f:
             conn.executescript(f.read())
     conn.executescript(SCHEMA)
-    ensure_parent_column(conn)
+    ensure_columns(conn)
     ensure_latest_view(conn)
     return conn
 
 
-# Give a database made before parents existed its `parent` column (empty: no item has one), once.
-def ensure_parent_column(conn):
-    columns = [row["name"] for row in conn.execute("PRAGMA table_info(versions)")]
-    if "parent" not in columns:
-        conn.execute("ALTER TABLE versions ADD COLUMN parent INTEGER")
-        conn.commit()
+# Give a database made before them the columns added since (empty: no item had a parent, no row a known
+# user), once each.
+def ensure_columns(conn):
+    for table, column, declaration in ADDED_COLUMNS:
+        columns = [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]
+        if column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+            conn.commit()
 
 
 # Create the `latest` view, or replace one of another definition (a database made when it was `v.*`, which put the
@@ -203,6 +245,21 @@ def get_item(conn, item_id, include_deleted=False):
     return row
 
 
+# The name of the user running this command (--user, else TRACK_USER), trimmed; None when not given.
+USER = None
+
+
+# The id of the user writing, their row made on their first write, with today's write of `kind` (item,
+# note or rank) dated in it. Only a write asks for it, so a read needs no user; a write without one fails.
+def writer(conn, kind):
+    if not USER:
+        raise TrackError(f"a write needs a user: pass --user NAME or set {USER_VARIABLE}")
+    date = now()
+    conn.execute("INSERT OR IGNORE INTO users (name, first_use) VALUES (?, ?)", (USER, date))
+    conn.execute(f"UPDATE users SET last_{kind} = ? WHERE name = ?", (date, USER))
+    return conn.execute("SELECT id FROM users WHERE name = ?", (USER,)).fetchone()["id"]
+
+
 # Append a new version of an item: the latest row with `changes` applied, and say so (`#ID vN`), so
 # every write that makes a version names what it wrote. A column given the value it already has is
 # no change, and with no change left nothing is written: no empty versions. Returns whether a
@@ -221,12 +278,13 @@ def new_version(conn, item_id, changes):
     if "parent" in changes:
         check_parent(conn, item_id, values["parent"])
         # A rank is a position among the parent's children: another parent, another list.
+        log_rank(conn, item_id, row["rank"], None)
         conn.execute("DELETE FROM ranks WHERE item_id = ?", (item_id,))
     columns = ", ".join(VERSIONED)
     marks = ", ".join("?" for _ in VERSIONED)
     conn.execute(
-        f"INSERT INTO versions (item_id, version, changed, {columns}) VALUES (?, ?, ?, {marks})",
-        (item_id, row["version"] + 1, now(), *(values[column] for column in VERSIONED)))
+        f"INSERT INTO versions (item_id, version, changed, {columns}, user_id) VALUES (?, ?, ?, {marks}, ?)",
+        (item_id, row["version"] + 1, now(), *(values[column] for column in VERSIONED), writer(conn, "item")))
     if "body" in changes:
         warn_references(conn, changes["body"], "body")
     print(f"#{item_id} v{row['version'] + 1}")
@@ -442,15 +500,31 @@ def rankable(row):
 # parent (the top level is the list of the items without one), dropping the rank of anything that
 # can no longer hold one (closed, postponed, deleted).
 def renumber(conn):
-    conn.execute(
-        "DELETE FROM ranks WHERE item_id NOT IN "
-        "(SELECT item_id FROM latest WHERE deleted = 0 AND " + RANKABLE_SQL + ")")
+    unrankable = ("FROM ranks WHERE item_id NOT IN "
+                  "(SELECT item_id FROM latest WHERE deleted = 0 AND " + RANKABLE_SQL + ")")
+    # A rank lost by a change of the item (closed, postponed, deleted) is that item's rank change.
+    for row in conn.execute("SELECT item_id, rank " + unrankable).fetchall():
+        log_rank(conn, row["item_id"], row["rank"], None)
+    conn.execute("DELETE " + unrankable)
     rows = conn.execute("SELECT r.item_id, l.parent FROM ranks r JOIN latest l ON l.item_id = r.item_id "
                         "ORDER BY r.rank, r.item_id").fetchall()
     positions = Counter()
     for row in rows:
         positions[row["parent"]] += 1
         conn.execute("UPDATE ranks SET rank = ? WHERE item_id = ?", (positions[row["parent"]], row["item_id"]))
+
+
+# Log a change of an item's own rank (`None`: out of the list), with who made it; nothing when it is the same.
+def log_rank(conn, item_id, old, new):
+    if old != new:
+        conn.execute("INSERT INTO rank_changes (item_id, old_rank, new_rank, date, user_id) VALUES (?, ?, ?, ?, ?)",
+                     (item_id, old, new, now(), writer(conn, "rank")))
+
+
+# An item's rank now; None out of the list.
+def current_rank(conn, item_id):
+    row = conn.execute("SELECT rank FROM ranks WHERE item_id = ?", (item_id,)).fetchone()
+    return row["rank"] if row else None
 
 
 # What a rank write says it wrote: the item's position, or the backlog for 0.
@@ -464,17 +538,19 @@ def set_rank(conn, item_id, position):
     row = get_item(conn, item_id)
     if position < 0:
         raise TrackError("rank must be 0 (backlog) or a position from 1")
+    old = current_rank(conn, item_id)
     conn.execute("DELETE FROM ranks WHERE item_id = ?", (item_id,))
     renumber(conn)
-    if position == 0:
-        return
-    if not rankable(row):
-        raise TrackError(f"#{item_id} is {row['status']}; only open/doing items and draft specs can be ranked")
-    # Shift everything of the same list at or after the target position, then drop it in.
-    conn.execute("UPDATE ranks SET rank = rank + 1 WHERE rank >= ? AND item_id IN "
-                 "(SELECT item_id FROM latest WHERE parent IS ?)", (position, row["parent"]))
-    conn.execute("INSERT INTO ranks (item_id, rank) VALUES (?, ?)", (item_id, position))
-    renumber(conn)
+    if position != 0:
+        if not rankable(row):
+            raise TrackError(f"#{item_id} is {row['status']}; only open/doing items and draft specs can be ranked")
+        # Shift everything of the same list at or after the target position, then drop it in.
+        conn.execute("UPDATE ranks SET rank = rank + 1 WHERE rank >= ? AND item_id IN "
+                     "(SELECT item_id FROM latest WHERE parent IS ?)", (position, row["parent"]))
+        conn.execute("INSERT INTO ranks (item_id, rank) VALUES (?, ?)", (item_id, position))
+        renumber(conn)
+    # The rank it ended with: a position past the end of its list becomes the last one.
+    log_rank(conn, item_id, old, current_rank(conn, item_id))
 
 
 # Move an item to done/dropped: closed date set, rank cleared, optional final note; warns when
@@ -500,7 +576,8 @@ def close_item(conn, item_id, status, final_note):
 
 # Append a note and return its id; its references are checked like a body's, as a warning.
 def add_note(conn, item_id, text):
-    cur = conn.execute("INSERT INTO notes (item_id, date, text) VALUES (?, ?, ?)", (item_id, now(), text))
+    cur = conn.execute("INSERT INTO notes (item_id, date, text, user_id) VALUES (?, ?, ?, ?)",
+                       (item_id, now(), text, writer(conn, "note")))
     warn_references(conn, text, "note")
     return cur.lastrowid
 
@@ -517,10 +594,10 @@ def note_text(args):
 # note answers it (`answered_by`) and which questions it answers (`answers`, a list).
 def item_notes(conn, item_id):
     rows = conn.execute(
-        "SELECT n.*, q.note_id IS NOT NULL AS question, a.note_id AS answered_by, "
-        "(SELECT group_concat(b.question_id) FROM answers b WHERE b.note_id = n.id) AS answers "
-        "FROM notes n LEFT JOIN questions q ON q.note_id = n.id LEFT JOIN answers a ON a.question_id = n.id "
-        "WHERE n.item_id = ? ORDER BY n.id", (item_id,)).fetchall()
+        "SELECT n.id, n.item_id, n.date, n.text, u.name AS user, q.note_id IS NOT NULL AS question, "
+        "a.note_id AS answered_by, (SELECT group_concat(b.question_id) FROM answers b WHERE b.note_id = n.id) AS answers "
+        "FROM notes n LEFT JOIN users u ON u.id = n.user_id LEFT JOIN questions q ON q.note_id = n.id "
+        "LEFT JOIN answers a ON a.question_id = n.id WHERE n.item_id = ? ORDER BY n.id", (item_id,)).fetchall()
     return [dict(row, answers=sorted(int(i) for i in row["answers"].split(",")) if row["answers"] else [])
             for row in rows]
 
@@ -887,12 +964,17 @@ def cmd_list(conn, args):
     return False
 
 
+# Who wrote something, as the text output says it after its date (` by NAME`); nothing when unknown.
+def by(name):
+    return f" by {name}" if name else ""
+
+
 def cmd_show(conn, args):
     row = get_item(conn, args.id, include_deleted=args.deleted)
     if args.version is not None:
         old = conn.execute(
-            f"SELECT {', '.join('v.' + column for column in VERSION_COLUMNS)}, i.created, NULL AS rank "
-            "FROM versions v JOIN items i ON i.id = v.item_id "
+            f"SELECT {', '.join('v.' + column for column in VERSION_COLUMNS)}, i.created, NULL AS rank, {USERS_COLUMNS} "
+            f"FROM versions v JOIN items i ON i.id = v.item_id {USERS_JOIN} "
             "WHERE v.item_id = ? AND v.version = ?", (args.id, args.version)).fetchone()
         if old is None:
             raise TrackError(f"#{args.id} has no version {args.version}")
@@ -916,7 +998,7 @@ def cmd_show(conn, args):
     closed = f"  closed {row['closed']}" if row["closed"] else ""
     deleted = "  DELETED" if row["deleted"] else ""
     print(f"#{row['item_id']} {row['type']} {row['status']}{rank}  [{row['subject']}]  {row['title']}{deleted}")
-    print(f"created {row['created']}{closed}  v{row['version']} {row['changed']}")
+    print(f"created {row['created']}{by(row['created_by'])}{closed}  v{row['version']} {row['changed']}{by(row['changed_by'])}")
     if row["parent"] is not None:
         print(f"parent {expand_references(conn, '#' + str(row['parent']))}")
     if kids:
@@ -930,21 +1012,25 @@ def cmd_show(conn, args):
     if notes:
         print()
         for note in notes:
-            print(f"- {note['date']}{note_label(note)}: {note['text']}")
+            print(f"- {note['date']}{by(note['user'])}{note_label(note)}: {note['text']}")
     return False
 
 
 def cmd_history(conn, args):
     get_item(conn, args.id, include_deleted=True)
     rows = conn.execute(
-        f"SELECT {', '.join(VERSION_COLUMNS)} FROM versions WHERE item_id = ? ORDER BY version", (args.id,)).fetchall()
+        f"SELECT {', '.join('v.' + column for column in VERSION_COLUMNS)}, u.name AS changed_by FROM versions v {USERS_JOIN} "
+        "WHERE v.item_id = ? ORDER BY v.version", (args.id,)).fetchall()
     if emit_json(args, rows):
         return False
     width, status = subject_width(rows), status_width(rows)
-    for row in rows:
+    # Who made each version, after its date; `?` when unknown (written before users existed).
+    users = [row["changed_by"] or "?" for row in rows]
+    user_width = max(len(user) for user in users)
+    for row, user in zip(rows, users):
         deleted = "  DELETED" if row["deleted"] else ""
         parent = f"  parent #{row['parent']}" if row["parent"] is not None else ""
-        print(f"v{row['version']:<3} {row['changed']}  {row['type']:<8} {row['status']:<{status}} "
+        print(f"v{row['version']:<3} {row['changed']}  {user:<{user_width}}  {row['type']:<8} {row['status']:<{status}} "
               f"{row['subject']:<{width}} {row['title']}{deleted}{parent}")
     return False
 
@@ -1024,9 +1110,9 @@ def cmd_add(conn, args):
     cur = conn.execute("INSERT INTO items (created) VALUES (?)", (today(),))
     item_id = cur.lastrowid
     conn.execute(
-        "INSERT INTO versions (item_id, version, changed, type, status, subject, title, body, parent) "
-        "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)",
-        (item_id, now(), args.type, status, args.subject or "", args.title, body, args.parent))
+        "INSERT INTO versions (item_id, version, changed, type, status, subject, title, body, parent, user_id) "
+        "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (item_id, now(), args.type, status, args.subject or "", args.title, body, args.parent, writer(conn, "item")))
     if args.rank:
         set_rank(conn, item_id, args.rank)
     warn_references(conn, body, "body")
@@ -1158,13 +1244,16 @@ def existing_note(conn, note_id, item_id):
     return note
 
 
-# The note `ask` or `answer` marks: an existing one (`--note`) or a new one with the text given.
+# The note `ask` or `answer` marks: an existing one (`--note`) or a new one with the text given. Marking
+# an existing note is a note write too: it needs a user and dates their last note change.
 def marked_note(conn, args, item_id):
     if args.note is None:
         return add_note(conn, item_id, note_text(args))
     if args.text is not None or args.file is not None:
         raise TrackError("a text or --note, not both")
-    return existing_note(conn, args.note, item_id)["id"]
+    note_id = existing_note(conn, args.note, item_id)["id"]
+    writer(conn, "note")
+    return note_id
 
 
 # A question note, open until `answer`: a new note, or an existing one with --note (how the notes
@@ -1308,6 +1397,18 @@ def cmd_rank(conn, args):
     set_rank(conn, args.id, args.position)
     print(rank_line(args.id, args.position))
     return True
+
+
+# Every user who has written, in the order they first did: their first write and the last change of each kind.
+def cmd_users(conn, args):
+    rows = conn.execute("SELECT name, first_use, last_item, last_note, last_rank FROM users ORDER BY id").fetchall()
+    if emit_json(args, rows):
+        return False
+    width = max((len(row["name"]) for row in rows), default=0)
+    for row in rows:
+        lasts = "  ".join(f"{kind} {row['last_' + kind] or '-'}" for kind in USER_KINDS)
+        print(f"{row['name']:<{width}}  first {row['first_use']}  last: {lasts}")
+    return False
 
 
 def cmd_subjects(conn, args):
@@ -1792,10 +1893,15 @@ def cmd_dump(conn, args):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(prog="track", description="Specs, features, bugs, debt and problems.")
+    # No shortened options (`--use` for `--user`): an option is read only by its full name, so whoever reads a
+    # command line before handing it over (a wrapper looking for `--user` and `--dir`) reads it as the CLI does.
+    parser = argparse.ArgumentParser(prog="track", description="Specs, features, bugs, debt and problems.",
+                                     allow_abbrev=False)
     parser.add_argument("--dir", dest="tracker_dir", metavar="PATH",
                         help=f"the tracker folder: database, dump and sections file (default: ${DIR_VARIABLE})")
     parser.add_argument("--json", action="store_true", help="machine-readable output for the reading commands")
+    parser.add_argument("--user", metavar="NAME",
+                        help=f"who is writing, a plain name (default: ${USER_VARIABLE}); needed by every write, ignored by reads")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("guide", help="print the reference: how the tracker works and how to use it")
@@ -1939,6 +2045,9 @@ def build_parser():
     p.add_argument("position", type=int)
     p.set_defaults(func=cmd_rank)
 
+    p = sub.add_parser("users", help="every user who has written: first write and last change of items, notes and ranks")
+    p.set_defaults(func=cmd_users)
+
     p = sub.add_parser("subjects", help="distinct subjects with open counts")
     p.set_defaults(func=cmd_subjects)
 
@@ -1951,6 +2060,8 @@ def build_parser():
 
     p = sub.add_parser("dump", help="rewrite the SQL dump")
     p.set_defaults(func=cmd_dump)
+    for command in sub.choices.values():
+        command.allow_abbrev = False  # each command's options too: `--body-fi` is not `--body-file`
     return parser
 
 
@@ -2031,8 +2142,9 @@ def main(argv=None):
     except TrackError as error:
         print(f"track: {error}", file=sys.stderr)
         return 1
-    global SECTIONS_FILE
+    global SECTIONS_FILE, USER
     SECTIONS_FILE = sections_path(args.db)
+    USER = (args.user if args.user is not None else os.environ.get(USER_VARIABLE, "")).strip() or None
     conn = connect(args.db)
     try:
         changed = args.func(conn, args)
