@@ -1,4 +1,4 @@
-# trackertron2000
+<p align="center"><img src="Trackertron2000_logo.png" alt="trackertron2000"></p>
 
 A tracker for a project's specification and its to-do list, made to be used by an AI agent and its
 user: specs, features, bugs, debt and potential problems in a small SQLite database, behind a CLI
