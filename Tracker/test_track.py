@@ -1002,6 +1002,10 @@ class TrackTest(unittest.TestCase):
         self.add("debt", "Vieja")
         self.add("problem", "Borrado")
         self.assertEqual(self.ok("sections", "--check"), [])
+        # Every type's sections, as the sections file has them.
+        self.assertEqual(json.loads("\n".join(self.ok("--json", "sections", "--types"))),
+                         {type_: list(titles) for type_, titles in self.SECTIONS.items()})
+        self.assertEqual(self.ok("sections", "--types")[1], "feature: " + ", ".join("## " + t for t in self.SECTIONS["feature"]))
         self.force_body(2, "## Qué es\n\nAlgo.\n\n## Qué hay que hacer\n\nArreglarlo.")
         self.force_body(3, "Texto suelto.")
         self.ok("delete", "3")  # deleted items are not checked
@@ -1013,7 +1017,7 @@ class TrackTest(unittest.TestCase):
         rows = json.loads("\n".join(self.ok("--json", "sections", "--check")))
         self.assertEqual([(r["item_id"], r["type"]) for r in rows], [(2, "debt")])
         self.assertIn("expected:", rows[0]["problem"])
-        self.assertIn("an id or --check", self.fails("sections"))
+        self.assertIn("an id, --check or --types", self.fails("sections"))
 
     def test_section_across_items(self):
         self.add("feature", "Uno", "--rank", "1", "--body", self.make_body("feature", {"Qué hay que hacer": "Hacer uno.\n\n### Paso\n\nA."}))
@@ -1244,6 +1248,7 @@ class TrackTest(unittest.TestCase):
         target = os.path.join(self.dir.name, "Tracker")
         self.assertEqual(self.run_track("init", "--language", "en", folder=target)[0], 0)
         env = {key: value for key, value in os.environ.items() if key not in ("TRACKER_DIR", "TRACKER_HOME")}
+        env["TRACK_USER"] = "Tester"  # every write names its user
         launch = lambda *args, stdin=None: subprocess.run(
             ["sh", os.path.join(target, "track"), *args], env=env, capture_output=True,
             input=None if stdin is None else stdin.encode("utf-8"))

@@ -1125,13 +1125,24 @@ def cmd_add(conn, args):
 def cmd_sections(conn, args):
     if args.check:
         return check_sections(conn, args)
+    if args.types:
+        return list_type_sections(args)
     if args.id is None:
-        raise TrackError("sections needs an id or --check")
+        raise TrackError("sections needs an id, --check or --types")
     _, sections = parse_sections(get_item(conn, args.id)["body"])
     if emit_json(args, [{"level": s["level"], "title": s["title"]} for s in sections]):
         return False
     for section in sections:
         print("#" * section["level"] + " " + section["title"])
+    return False
+
+
+# Every type's fixed sections, in order: what a new item's body starts as (its template), for a form to show.
+def list_type_sections(args):
+    if emit_json(args, {type_: list(type_sections(type_)) for type_ in TYPES}):
+        return False
+    for type_ in TYPES:
+        print(f"{type_}: " + ", ".join("#" * SECTION_LEVEL + " " + title for title in type_sections(type_)))
     return False
 
 
@@ -1962,9 +1973,11 @@ def build_parser():
     p.add_argument("--parent", type=item_id, metavar="ID")
     p.set_defaults(func=cmd_add)
 
-    p = sub.add_parser("sections", help="the body's markdown headings, one per line; --check: the items off their type's sections")
+    p = sub.add_parser("sections", help="the body's markdown headings, one per line; --check: the items off their type's "
+                                        "sections; --types: every type's sections")
     p.add_argument("id", type=item_id, nargs="?")
     p.add_argument("--check", action="store_true", help="every item whose body does not follow its type's sections")
+    p.add_argument("--types", action="store_true", help="every type's fixed sections, in order")
     p.set_defaults(func=cmd_sections)
 
     p = sub.add_parser("section", help="one section's content; --set/--set-file replaces it")

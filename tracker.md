@@ -140,6 +140,7 @@ Every `ID` argument (and `--mentions ID`) takes the id bare or with its `#` (`42
 | `track history ID` | one line per version: `vN date user type status subject title [DELETED] [parent #P]` (`?` for an unknown user) |
 | `track add TYPE "title" [--subject X] [--status draft\|open] [--body TEXT \| --body-file PATH] [--rank N] [--parent ID]` | new item; default status `open`, unranked (`--rank`: its position in its parent's list, or the top level's). Without a body, the body is the type's sections, empty; a body given must follow them. Prints the new id |
 | `track sections ID` | the body's markdown headings, one per line |
+| `track sections --types` | every type's fixed sections, in order, one line per type (`spec: ## What it is, ## Rules`): what a new item's body starts as |
 | `track sections --check` | every live item whose body does not follow its type's sections, each followed by what was expected and what was found; nothing when all do |
 | `track section ID TITLE` | one section's content (heading line excluded) |
 | `track section ID TITLE --set TEXT` / `--set-file PATH` | replace that section's content, heading kept, the rest of the body untouched; fails if there is no such section |
@@ -308,7 +309,7 @@ report** is `item_id`, `title`, `type`, `status`, `subject`, then the list's own
   brought up to date the first time any command opens it.
 - `refs` gives `{"mentions", "missing", "mentioned_by"}`, each entry with `in`: `["body"]`, `["notes"]` or
   both; `refs --check` gives one `{"item_id", "section", "ref", "problem"}` per wrong reference; `subjects` gives
-  `{"subject", "open_count", "total"}`; `sections` gives `{"level", "title"}`; `section` the text alone.
+  `{"subject", "open_count", "total"}`; `sections` gives `{"level", "title"}` (`--types`: `{type: [titles]}`); `section` the text alone.
 
 **Every write says what it wrote**, one line each: `#ID vN` for a new version (`set`,
 `section --set`, `add-section`, `replace`, `close`, `drop`, `delete`, `restore`), `note N on #ID` for a
