@@ -1,9 +1,9 @@
 """The left pane: the items as a table with filters (search, type and status chips, subject,
-open questions, closed/deleted) and two orders: by id, or the "next" order with rank moves, where each child follows
-its parent, indented. The search is the
-CLI's (`list --search`), asked a moment after typing stops; the other filters are instant."""
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QShortcut
+open questions, closed/deleted) and its orders: the "next" order with rank moves, where each child follows its parent,
+indented, or a column's order (a click on its header; again, reversed). The search is the CLI's (`list --search`),
+asked a moment after typing stops, cleared by the red cross at its end; the other filters are instant."""
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLineEdit,
                                QTableView, QToolButton, QVBoxLayout, QWidget)
 
@@ -84,6 +84,42 @@ def next_tree_order(rows, by_id):
     return [dict(row, depth=len(keys) - 1) for keys, row in keyed]
 
 
+# The orders a column header sorts by, first click; a second click reverses it. Ties go by id, ascending.
+TYPE_ORDER = ("feature", "bug", "debt", "problem", "spec")
+STATUS_ORDER = ("doing", "open", "postponed", "draft", "done", "dropped")
+SORT_KEYS = {
+    "id": lambda row: -row["item_id"],  # the newest first
+    "type": lambda row: TYPE_ORDER.index(row["type"]) if row["type"] in TYPE_ORDER else len(TYPE_ORDER),
+    "status": lambda row: STATUS_ORDER.index(row["status"]) if row["status"] in STATUS_ORDER else len(STATUS_ORDER),
+    "subject": lambda row: (row["subject"] or "").casefold(),
+    "title": lambda row: row["title"].casefold(),
+}
+
+
+# `rows` sorted by a column, reversed or not. Rank keeps the ranked items first either way, in the next order
+# (reversed: the next order backwards), and the unranked after them by id.
+def sort_rows(rows, column, reverse, by_id):
+    if column == "rank":
+        ranked = [dict(row, depth=0) for row in next_tree_order([r for r in rows if r["rank"] is not None], by_id)]
+        unranked = sorted((r for r in rows if r["rank"] is None), key=lambda row: row["item_id"])
+        return (ranked[::-1] if reverse else ranked) + unranked
+    by_id_first = sorted(rows, key=lambda row: row["item_id"])  # stable sorts: ties stay by id
+    return sorted(by_id_first, key=SORT_KEYS[column], reverse=reverse)
+
+
+# A red cross, the search box's clear button.
+def clear_icon(colour):
+    pixmap = QPixmap(16, 16)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QPen(QColor(colour), 2.2, Qt.SolidLine, Qt.RoundCap))
+    painter.drawLine(4, 4, 12, 12)
+    painter.drawLine(12, 4, 4, 12)
+    painter.end()
+    return QIcon(pixmap)
+
+
 class ItemList(QWidget):
     """Filters + table. Emits `selected(item_id)` (None when nothing) and `move_requested(item_id,
     delta)` for Alt+Up/Down in the next order. Call `refresh()` after any write."""
@@ -115,6 +151,12 @@ class ItemList(QWidget):
         self.search_timer = QTimer(self, singleShot=True, interval=250)
         self.search_timer.timeout.connect(self._run_search)
         self.search.textChanged.connect(self.search_timer.start)
+        # The red cross at its end: clears it (shown only while there is text).
+        self.search_clear = QAction(clear_icon(TYPE_COLORS["bug"]), "Clear the search", self.search)
+        self.search_clear.triggered.connect(self.search.clear)
+        self.search.addAction(self.search_clear, QLineEdit.TrailingPosition)
+        self.search_clear.setVisible(False)
+        self.search.textChanged.connect(lambda text: self.search_clear.setVisible(bool(text)))
         layout.addWidget(self.search)
 
         chips = QHBoxLayout()
@@ -133,7 +175,7 @@ class ItemList(QWidget):
         row.addWidget(self.subject)
         self.order = QToolButton(text="Next order", checkable=True, checked=True,
                                  toolTip="Doing first, then the ranked items by rank; the rest after, by id. Children follow their parent")
-        self.order.toggled.connect(self.apply_filters)
+        self.order.toggled.connect(self._order_toggled)
         row.addWidget(self.order)
         self.only_questions = QToolButton(text="\u2753 Questions", checkable=True,
                                           toolTip="Only the items with an unanswered question, closed ones included")
@@ -169,6 +211,16 @@ class ItemList(QWidget):
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
         header.setSectionResizeMode(COLUMNS.index("title"), QHeaderView.Stretch)
         header.setHighlightSections(False)
+        # A click on a header sorts by its column (again: reversed); remembered between sessions.
+        self.settings = QSettings("trackertron2000", "TrackerGui")
+        saved = self.settings.value("sort", "")
+        self.sort = (saved.split(":")[0], saved.endswith(":reverse")) if saved else None
+        header.setSectionsClickable(True)
+        header.sectionClicked.connect(self._sort_by)
+        if self.sort:
+            self.order.blockSignals(True)
+            self.order.setChecked(False)
+            self.order.blockSignals(False)
         self.table.selectionModel().currentRowChanged.connect(self._on_current_changed)
         layout.addWidget(self.table, 1)
 
@@ -227,12 +279,42 @@ class ItemList(QWidget):
             if self.search_ids is not None and row["item_id"] not in self.search_ids:
                 continue
             rows.append(row)
+        by_id = {row["item_id"]: row for row in self.all_rows}
         if self.order.isChecked():
-            rows = next_tree_order(rows, {row["item_id"]: row for row in self.all_rows})
+            rows = next_tree_order(rows, by_id)
+        elif self.sort:
+            rows = sort_rows(rows, self.sort[0], self.sort[1], by_id)
+        self._show_sort()
         keep = self.current_id()
         self.model.set_rows(rows)
         if keep is not None and not self.select(keep):
             self.selected.emit(None)
+
+    # A header clicked: sort by its column, or reverse it when it is already the one; the next order steps aside.
+    def _sort_by(self, section):
+        column = COLUMNS[section]
+        reverse = bool(self.sort and self.sort[0] == column and not self.sort[1])
+        self.sort = (column, reverse)
+        self.settings.setValue("sort", column + (":reverse" if reverse else ""))
+        self.order.blockSignals(True)
+        self.order.setChecked(False)
+        self.order.blockSignals(False)
+        self.apply_filters()
+
+    # The next order switched on: the column sort is dropped (and forgotten).
+    def _order_toggled(self, checked):
+        if checked:
+            self.sort = None
+            self.settings.remove("sort")
+        self.apply_filters()
+
+    # The header's arrow on the sorted column: up for the first order, down reversed; none in the next order.
+    def _show_sort(self):
+        header = self.table.horizontalHeader()
+        sorted_now = self.sort and not self.order.isChecked()
+        header.setSortIndicatorShown(bool(sorted_now))
+        if sorted_now:
+            header.setSortIndicator(COLUMNS.index(self.sort[0]), Qt.DescendingOrder if self.sort[1] else Qt.AscendingOrder)
 
     def current_id(self):
         return self.model.item_id_at(self.table.currentIndex().row())
