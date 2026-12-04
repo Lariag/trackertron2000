@@ -5,6 +5,7 @@ TRACKER_DIR variable). Back and forward walk the items visited, as in a web brow
 import argparse
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -14,10 +15,17 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QMainWindow, QMessageB
                                QWidget, QVBoxLayout)
 
 from cli import CliError, Tracker, rankable  # noqa: E402
+from icon import project_icon  # noqa: E402
 from dialogs import QuickAddDialog, ReportDialog  # noqa: E402
 from item_list import ItemList  # noqa: E402
 from item_view import ItemView  # noqa: E402
 from theme import STYLESHEET  # noqa: E402
+
+# The least time between two redraws of the project's icon, in seconds: it follows items added and removed, not each.
+ICON_SECONDS = 10 * 60
+
+# The tracker's name, in the window's title.
+APP_NAME = "Trackertron2000"
 
 SHORTCUTS = ("Ctrl+N new   Ctrl+F search   Ctrl+S save body   Ctrl+Enter note   Ctrl+Shift+D done   "
              "Alt+Up/Down move rank   Alt+Left/Right back/forward   F5 refresh   Ctrl+R reload item")
@@ -29,7 +37,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.tracker = tracker
         # Who the window writes as, in its title; without one the CLI takes TRACK_USER or refuses writes.
-        self.setWindowTitle(f"Tracker — {tracker.user}" if tracker.user else "Tracker")
+        self.setWindowTitle(f"{APP_NAME} — {tracker.user}" if tracker.user else APP_NAME)
         self.settings = QSettings("trackertron2000", "TrackerGui")
 
         self.items = ItemList(tracker)
@@ -65,6 +73,7 @@ class MainWindow(QMainWindow):
         self.items.export_requested.connect(self.export)
         self.items.report_requested.connect(lambda: ReportDialog(self, self.tracker).show())
         self.view.changed.connect(self.items.refresh)
+        self.view.count_changed.connect(self._refresh_icon)
         self.view.open_requested.connect(self._open_item)
         self.view.error.connect(lambda message: self.statusBar().showMessage(message, 6000))
 
@@ -77,6 +86,21 @@ class MainWindow(QMainWindow):
         if not self.settings.contains("split"):
             self.split.setSizes([560, 840])
         self.items.refresh()
+        self._icon_drawn = None
+        self._refresh_icon()
+
+    # The window's icon drawn from the project's items (its report): at the start, and after items are added or removed,
+    # at most every ICON_SECONDS. With no items, or no report, the window keeps the default icon.
+    def _refresh_icon(self):
+        if self._icon_drawn is not None and time.monotonic() - self._icon_drawn < ICON_SECONDS:
+            return
+        self._icon_drawn = time.monotonic()
+        try:
+            icon = project_icon(self.tracker.report()["items"]["by_type"])
+        except (CliError, KeyError, ValueError):
+            return
+        if icon is not None:
+            self.setWindowIcon(icon)
 
     # Open an item named by a link (a parent, a child): selected in the list, or shown alone when the
     # filters hide it.
@@ -146,6 +170,7 @@ class MainWindow(QMainWindow):
             return
         try:
             item_id = self.tracker.add(**dialog.values())
+            self._refresh_icon()
         except CliError as error:
             QMessageBox.warning(self, "Tracker", str(error))
             return

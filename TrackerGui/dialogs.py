@@ -1,9 +1,11 @@
-"""The dialogs: quick add (Enter creates), add section, history (versions with the old bodies)."""
-from PySide6.QtCore import Qt
+"""The dialogs: quick add (Enter creates), add section, history (versions with the old bodies), the report."""
+from datetime import datetime
+
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-                               QHBoxLayout, QLineEdit, QListWidget, QPlainTextEdit, QSpinBox,
-                               QSplitter, QTextEdit, QVBoxLayout)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+                               QHBoxLayout, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QPushButton,
+                               QSpinBox, QSplitter, QTextEdit, QVBoxLayout)
 
 from cli import CliError, TYPES
 
@@ -144,7 +146,8 @@ class HistoryDialog(QDialog):
 
 
 class ReportDialog(QDialog):
-    """The statistics of `track report` as plain text, one section after another; its own window."""
+    """The statistics of `track report` as plain text, one section after another; its own window, with a button that
+    saves the report as a markdown file."""
 
     def __init__(self, parent, tracker):
         super().__init__(parent)
@@ -152,13 +155,41 @@ class ReportDialog(QDialog):
         self.setWindowTitle("Report")
         self.resize(900, 750)
         layout = QVBoxLayout(self)
-        view = QPlainTextEdit(readOnly=True, objectName="monospace")  # fixed columns: the stylesheet sets the font
-        view.setLineWrapMode(QPlainTextEdit.NoWrap)
-        layout.addWidget(view)
+        top = QHBoxLayout()
+        top.addStretch()
+        self.download = QPushButton("Download", toolTip="Save the report as a markdown file", enabled=False)
+        self.download.clicked.connect(self._save)
+        top.addWidget(self.download)
+        layout.addLayout(top)
+        self.view = QPlainTextEdit(readOnly=True, objectName="monospace")  # fixed columns: the stylesheet sets the font
+        self.view.setLineWrapMode(QPlainTextEdit.NoWrap)
+        layout.addWidget(self.view)
         try:
-            view.setPlainText(report_text(tracker.report()))
+            self.view.setPlainText(report_text(tracker.report()))
+            self.download.setEnabled(True)
         except CliError as error:
-            view.setPlainText(str(error))
+            self.view.setPlainText(str(error))
+
+    # Save the report shown as markdown: a heading and the time, then the text as shown. The file name carries the date
+    # and time; the folder is the last one used.
+    def _save(self):
+        settings = QSettings("trackertron2000", "TrackerGui")
+        now = datetime.now()
+        name = f"tracker_report_{now.strftime('%Y%m%d_%H%M%S')}.md"
+        folder = settings.value("report_dir", "")
+        path, _ = QFileDialog.getSaveFileName(self, "Save the report", f"{folder}/{name}" if folder else name,
+                                              "Markdown (*.md)")
+        if not path:
+            return
+        fence = "```"
+        text = f"# Report\n\n{now.strftime('%Y-%m-%d %H:%M:%S')}\n\n{fence}text\n{self.view.toPlainText()}\n{fence}\n"
+        try:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+        except OSError as error:
+            QMessageBox.warning(self, "Report", f"Could not save the report: {error}")
+            return
+        settings.setValue("report_dir", path.rsplit("/", 1)[0])
 
 
 # A table: the header cells (and `tail_header` over the tails) over rows of (label, cells, tail);

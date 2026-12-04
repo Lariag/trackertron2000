@@ -101,6 +101,8 @@ class ItemView(QWidget):
     error = Signal(str)
     # An item to open, from a link in the parent and children line.
     open_requested = Signal(int)
+    # The project's items changed in number: one deleted or restored.
+    count_changed = Signal()
 
     def __init__(self, tracker):
         super().__init__()
@@ -525,11 +527,13 @@ class ItemView(QWidget):
 
     def _delete(self):
         if self.item and QMessageBox.question(self, "Delete", f"Delete #{self.item['item_id']}? It can be restored.") == QMessageBox.Yes:
-            self._write(lambda: self.tracker.delete(self.item["item_id"]))
+            if self._write(lambda: self.tracker.delete(self.item["item_id"])):
+                self.count_changed.emit()
 
     def _restore(self):
         if self.item:
-            self._write(lambda: self.tracker.restore(self.item["item_id"]))
+            if self._write(lambda: self.tracker.restore(self.item["item_id"])):
+                self.count_changed.emit()
 
     def _history(self):
         if self.item:
